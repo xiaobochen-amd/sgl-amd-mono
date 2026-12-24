@@ -29,7 +29,7 @@ A stage is `stage_xxx(c, layer, ...)` in `stages/<file>.py`. Import what it need
 | a stage's weights come from at least 128 CTAs on both dies | one die streams half the bandwidth | placement mode `"spread"` for stages with fewer than 256 tasks |
 | control flow around a WMMA is wave-uniform; mask results, not instructions | WMMA needs EXEC all ones | `c.wave` / `c.bid` are SGPR values; `c.rsrc_if` gives idle waves an empty descriptor |
 | f32 -> FP8 only after a clamp to +-448, or where the value cannot exceed it | FP16_OVFL is 0: above 464 the convert gives NaN | `fp8_quant4` (`clamp=False` only under the row's own amax), `clamp448` |
-| a `(step, launch_id)` is launched once | its pairs would still be current | the host moves the step on after every step (`epoch[:1].add_(1)`) |
+| a `(step, launch_id)` is launched once | its pairs would still be current | the step moves on after every step: in a stage test the host does it (`epoch[:1].add_(1)`), in serving every CTA moves its own word on (`MonoBuild.steps`, `c.end_step()`) |
 
 ## 2. Writing traced code (FlyDSL 0.5.5)
 
@@ -71,8 +71,9 @@ The kernel is traced once; Python runs at trace time. What matters in stage code
 | `c.tid`, `c.lane`, `c.m`, `c.h` | thread 0..511, lane 0..31, `lane % 16` (WMMA A row / B column), `lane // 16` |
 | `c.wave`, `c.bid` | wave 0..15 and CTA 0..255 (wave-uniform) |
 | `c.dslot`, `c.die` | die-ordered slot of the CTA (0..127 die 0, 128..255 die 1), die |
-| `c.tag`, `c.step` | the launch's mailbox tag `step * 64 + launch_id + 1`, the step (word 0 of `epoch`) |
+| `c.tag`, `c.step` | the launch's mailbox tag `step * 64 + launch_id + 1`, the step (word 0 of `epoch`; the CTA's own word unless `key.steps` is `"host"`) |
 | `c.h_in`, `c.h_out`, `c.ptab`, `c.scratch`, `c.epoch`, `c.launch_id` | the launch arguments |
+| `c.hin_addr`, `c.ids_addr` | with `key.mtp_args` the addresses of an MTP launch's hidden states and token ids: its `h_in` and `launch_id` arguments (`c.launch_id` is 0 then) |
 | `c.xs`, `c.xi`, `c.xb`, `c.red` | the LDS arena as f32 / i32 / bf16 pointers (`c.xs + word`), the accumulator exchange area |
 | `c.M` | the LDS map (`LY.lds_map(S)`, word offsets, section 4) |
 | `c.regions` | `LY.scratch_layout(n_layers + 2, S, R)[0]` |
@@ -360,7 +361,8 @@ Host contract (B2 implements the fixtures; `harness.StageHost` is the reference)
 * `h_in`, `h_out`: bf16 `[S, 10240]`. `ptab`: int64 `[(n_layers + 2) * N_PTR]`, row `layer` = `LY.P_*`, row
   `n_layers` = `LY.G_*`, row `n_layers + 1` = the final mixer's. `scratch`: `LY.scratch_layout(n_layers + 2,
   S, R)` bytes, zeroed once. `epoch`: int32, word 0 the step, words 1-2 the wait deadline in clock ticks
-  (`guard.deadline_ticks(seconds)`, int64), words 3-5 the guard's error words (all zero after a clean launch).
+  (`guard.deadline_ticks(seconds)`, int64), words 3-5 the guard's error words (all zero after a clean launch);
+  from `LY.EPOCH_OWN` on a pair a CTA, its own step (`LY.EPOCH_WORDS` words in all).
 * Tag of a launch: `LY.launch_tag(step, launch_id) = step * 64 + launch_id + 1`.
 * Publish an input: pair i of region `"L<layer>.<name>"` = int32 at `regions[name] + 8 i` (value) and `+ 4`
   (tag := the launch's tag). In a captured graph compute the tag on the device (`epoch[:1] * 64 +
@@ -368,7 +370,7 @@ Host contract (B2 implements the fixtures; `harness.StageHost` is the reference)
 * Read an output: the value words of the region's pairs; every pair the stage must write carries the
   launch's tag (a stale tag = not written).
 * After every step `epoch[:1].add_(1)` (a device op, captured in the graph). Never launch a
-  `(step, launch_id)` twice.
+  `(step, launch_id)` twice. A build with `steps="own_end"` moves the step on itself, word 0 included.
 * Launch through a `CompiledFunction` (`aiter...tensor_shim._run_compiled(launch, *args, stream)`), never by
   calling the `@flyc.jit` launcher (it re-traces every call).
 

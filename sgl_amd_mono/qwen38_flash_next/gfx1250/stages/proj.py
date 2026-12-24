@@ -4,7 +4,8 @@
 
 * ``stage_in_proj`` (GDN layers): SGLang's packed input projection, one W8A8 GEMM of
   the FP8 ``[16512, 2560]`` weight (``_finalize_fused_fp8_in_proj``: q | k | v | z |
-  b | a | zero pad) with the mixer output ``a.mixx`` -> ``ip`` bf16 pairs
+  b | a | zero pad) with the mixer output ``a.mixx`` (bf16, or FP8 codes:
+  ``layout.mixx_codes``) -> ``ip`` bf16 pairs
   ``[S][16480]`` (q 0:2048, k 2048:4096, v 4096:10240, z 10240:16384, b 16384:16432,
   a 16432:16480). The GDN core reads b / a from ``ip``.
 * ``stage_qsa_proj`` (QSA layers and the MTP draft layer): SGLang's ``qkv_proj``
@@ -12,7 +13,8 @@
   tiles numbered one after the other) -> ``qp`` bf16 pairs ``[S][13952]``.
 * ``stage_out_proj`` (every layer): GDN ``out_proj`` / QSA ``o_proj`` ``[2560, 6144]``
   on the block output ``og`` (FP8 scale of a row from the producers' ``og_amax``
-  partials), then the hyper-connection combine into ``h1`` + ``h1ssq``.
+  partials; or ``og`` already as FP8 codes: ``layout.og_codes``), then the
+  hyper-connection combine into ``h1`` + ``h1ssq``.
 
 Numerics. Every GEMM is **bit-identical (bf16) to ``aiter.gemm_a8w8_bpreshuffle``**
 on SGLang's per-token quantization of the same bf16 input
@@ -96,6 +98,8 @@ out_proj: ``"spread"`` over both dies, past the GDN core's CTAs; a die computes
 one half of the tiles, neighbours (``_out_tile``).
 """
 
+from functools import partial
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -132,6 +136,7 @@ from ..base import (
     xred,
 )
 from ..config import GDN_HV, GDN_VAL_DIM, HC, HC_DIM, HIDDEN
+from .mix import _poll_wave
 
 __all__ = [
     "IP_PLACES",
@@ -932,10 +937,10 @@ def _stage_cols(c, x, K, sw, nsw, five, act, amx, parts):
 
 @flyc.jit
 def _tile_wave(
-    c, sk, relay, ks, slot, part, rg, live, wa, sa, rl, n_rg, act, mbx, row_pairs
+    c, sk, relay, ks, slot, part, rg, live, wa, sa, rl, n_rg, act, mbx, row_pairs, nb
 ):
     """A tile wave of a K = 2560 GEMM: its K half of the tile in flight, then the
-    staging waves' barriers, the K sk, and (the tile's last wave) the outputs."""
+    staging waves' ``nb`` barriers, the K sk, and (the tile's last wave) the outputs."""
     last = live & (part == ks - 1)
     # the epilogue's row scales first: loads return in issue order
     wsc = _row_scales(c, sa, rl, last, n_rg)
@@ -944,7 +949,7 @@ def _tile_wave(
     if const_expr(PROBE_LANDED and TL_DETAIL and c.timeline is not None):
         rocdl.s_wait_loadcnt(0)
         _mark(c, TL_LANDED, c.lane == 0)
-    for _ in range_constexpr(NB_STAGE):
+    for _ in range_constexpr(nb):
         c.barrier()
     _mark(c, TL_STAGED)
     parts = _kparts(c, sk, ks, slot, part, units, relay)
@@ -966,7 +971,9 @@ def _gemm_rows(c, x, seg, slot_tile, five, mbx, row_pairs, sk, relay):
     ``five``) are tile slots: their two waves hold the tile's weights and relay it.
     The other waves stage the activation. ``seg(rg)`` -> (weight address, scale
     address, tile in that weight, tiles of the descriptor); ``slot_tile(slot)`` ->
-    (row tile, live): a dead tile slot reads zeros without traffic."""
+    (row tile, live): a dead tile slot reads zeros without traffic. ``x`` is ``a.mixx``:
+    bf16, or with ``layout.mixx_codes`` FP8 codes."""
+    codes = LY.mixx_codes(c.key)
     ks = IP_KS
     slot = c.wave % IP_SLOTS
     part = c.wave // IP_SLOTS
@@ -991,14 +998,140 @@ def _gemm_rows(c, x, seg, slot_tile, five, mbx, row_pairs, sk, relay):
             act,
             mbx,
             row_pairs,
+            1 if codes else NB_STAGE,
         )
     else:
         sw = (slot - n0) + (IP_SLOTS - n0) * part
-        _stage_cols(c, x, HIDDEN, sw, 2 * (IP_SLOTS - n0), five, act, None, 0)
+        if const_expr(codes):
+            _stage_codes(
+                c, x, LY.MIXX_CODES, LY.mixx_code, partial(LY.mixx_scale, c.S), sw, None, act, five
+            )  # fmt: skip
+        else:
+            _stage_cols(c, x, HIDDEN, sw, 2 * (IP_SLOTS - n0), five, act, None, 0)
         for _ in range_constexpr(
             _kbarriers(sk, ks, relay) + 1
         ):  # + 1: _tile_wave's last
             c.barrier()
+
+
+def _code_rounds(S, row_codes, nsw, five):
+    """How ``_stage_codes`` deals the two-pair loads of [S] rows x [row_codes] pairs to its
+    threads -> (rounds, rounds that only a CTA with ``five`` has, at): ``at(pc, rounds)`` =
+    [(ok, row, first pair of the row)] of thread ``pc``, ok None: every thread has it.
+
+    * ``nsw`` staging waves that divide a row: thread i takes the loads i + 32 nsw j of
+      every row;
+    * else 8 staging waves, or 6 under the CTA-uniform ``five``, which do not: thread i
+      takes loads i + 256 j (192 j) of the rows laid end to end, so every thread has as
+      many, give or take one. After 5 rounds it is at the same pairs, 4 (3) rows further."""
+    cols = row_codes // 2
+    if five is None:
+        nthr = nsw * WAVE
+        assert row_codes == 2 * nthr * (cols // nthr), (row_codes, nsw)
+        its = [(j, t) for j in range(cols // nthr) for t in range(S)]
+        return its, [], lambda pc, js: [(None, t, (pc + j * nthr) * 2) for j, t in js]
+    many, few = IP_SLOTS * WAVE, (IP_SLOTS - 2) * WAVE  # threads
+    period, total = 5, S * cols
+    assert nsw is None and period * many == 4 * cols and period * few == 3 * cols
+    n, n5 = -(-total // many), -(-total // few)
+
+    def at(pc, js):
+        nthr = five.select(fx.Int32(few), fx.Int32(many))
+        rows = five.select(fx.Int32(3), fx.Int32(4))
+        own = {}
+        for k in sorted({j % period for j in js}):
+            q = pc + k * nthr
+            t = q // cols
+            own[k] = (t, (q - t * cols) * 2)
+        out = []
+        for j in js:
+            t, i = own[j % period]
+            t = t + (j // period) * rows
+            all_have = (j + 1) * (many if j < n else few) <= total
+            out.append((None if all_have else t < S, t, i))
+        return out
+
+    return list(range(n)), list(range(n, n5)), at
+
+
+@flyc.jit
+def _stage_codes(c, x, row_codes, code, scale, sw, nsw, act, five=None):
+    """The staging waves of a GEMM whose activation arrives quantized (``layout.og_codes``,
+    ``layout.mixx_codes``): the FP8 rows of the mailbox ``x`` -> the LDS rows ``act``, and the
+    rows' scales -> ASC. Pair ``code(t, i)`` holds the four codes of dword i of row t, ``i <
+    row_codes``; pair ``scale(t)`` its scale. Nothing is computed, so there is one LDS
+    barrier, at the end, and the waves with the weights wait for that one only.
+
+    Staging wave ``sw`` of ``nsw`` (or 8 / 6 under ``five``: ``_code_rounds``), two pairs a
+    load.
+
+    **What is read twice.** All CTAs read all rows, 21 .. 31 MB at S = 16: 2 .. 3 us of the
+    L2's bandwidth, so reading them again costs as much as the codes save. Therefore
+
+    * a wave first waits, with a pair a lane, for ``GATE_LANES`` samples of the codes, evenly
+      over the rows (requests and QSA rounds finish apart; a row's codes appear together,
+      once its max is known). The first wave's other lanes take the rows' scales in the same
+      poll. Only that wave does: the scales are one cache line, which every CTA reads;
+    * it then loads again only the pairs that were missing (``_poll_wave``). ``c.poll`` loads
+      a thread's whole batch again for one late pair.
+
+    A staging wave publishes nothing and the CTA's barrier needs every scale and every code
+    in any case, so the order of these waits cannot deadlock."""
+    S = c.S
+    act_off, stride = act
+    rounds, more, at = _code_rounds(S, row_codes, nsw, five)
+    assert S <= WAVE - GATE_LANES and act_off % 2 == 0 and stride % 2 == 0, act
+    sidx = sw * WAVE + c.lane
+    row = c.lane  # whose scale the thread takes
+    if const_expr(GATE_LANES > 0):
+        every = WAVE // GATE_LANES
+        k = c.lane // every
+        sample = c.lane % every == 0
+        row = c.lane - k - 1  # (of the lanes without a sample: 0, 1, ..)
+        ns = (IP_SLOTS if nsw is None else nsw) * GATE_LANES
+        step = row_codes // ns
+        i = ((sw * GATE_LANES + k + c.bid) % ns) * step + (c.bid * 7) % step
+        pair = sample.select(
+            code((k * S // GATE_LANES + sw) % S, i), scale(fx.min(row, S - 1))
+        )
+        mine = ~sample & (sidx < WAVE) & (row < S)
+        got = c.poll([(x, pair, 1, sample | mine)])[0][0]
+    else:
+        mine = sidx < S
+        got = c.poll([(x, scale(fx.min(row, S - 1)), 1, mine)])[0][0]
+    if mine:
+        fx.ptr_store(got.bitcast(fx.Float32), c.xs + (c.M.ASC + row))
+    _mark(c, TL_GATE, sidx == 0)
+
+    def take(js, first):
+        """The loads of the rounds ``js`` -> LDS."""
+        for b0 in range_constexpr(0, len(js), STAGE_BATCH):
+            its = at(fresh(sidx), js[b0 : b0 + STAGE_BATCH])
+            # (``_poll_wave``: the last one is a load that every lane has)
+            its = sorted(its, key=lambda it: it[0] is None)
+            specs = []
+            for ok, t, i in its:
+                spec = (x, code(t, i), 2)
+                specs.append(spec if ok is None else spec + (ok,))
+            got = _poll_wave(c, specs)
+            if const_expr(first and b0 == 0):
+                _mark(c, TL_POLLED, sidx == 0)
+            for k in range_constexpr(len(its)):
+                ok, t, i = its[k]
+                pair = fx.Vector.from_elements(got[k], fx.Int32)
+                word = c.xi + (act_off + t * stride + i)
+                if const_expr(ok is None):
+                    fx.ptr_store(pair, word)
+                else:
+                    if ok:
+                        fx.ptr_store(pair, word)
+
+    take(rounds, True)
+    if const_expr(len(more) > 0):
+        if five:
+            take(more, False)
+    _mark(c, TL_QUANT, sidx == 0)
+    c.barrier()
 
 
 # ====================================================================== in_proj
@@ -1290,6 +1423,7 @@ def _out_proj(c, layer, src, parts, base, mode, hc, ks, sk, npiece, relay, combi
         # the scale from the activation itself while its words fit the registers;
         # wider launches take it from the producers' partials and quantize in one pass
         amx = None if c.S * nj <= OUT_HOLD else c.mb(layer, "og_amax")
+        codes = LY.og_codes(c.key)  # ``og`` arrives as FP8 codes and scales
         if c.wave < ks:
             part = c.wave  # the tile's K pieces, in K order
             units = _issue(
@@ -1305,7 +1439,7 @@ def _out_proj(c, layer, src, parts, base, mode, hc, ks, sk, npiece, relay, combi
                 CM_NT,
             )
             _mark(c, TL_ISSUED)
-            for _ in range_constexpr(NB_STAGE):
+            for _ in range_constexpr(1 if codes else NB_STAGE):
                 c.barrier()
             _mark(c, TL_STAGED)
             _parts_store(c, sk, ks, part, units, relay)
@@ -1315,7 +1449,13 @@ def _out_proj(c, layer, src, parts, base, mode, hc, ks, sk, npiece, relay, combi
             # a thread's row pair p = its lane % 8 in every round of the combine
             wsc = _pair_scales(c, c.ptr(layer, LY.P_OUT_S), rg, c.lane % 8)
             pre = _fetch(c, combine, layer, hc, src, rg, sw, nsw)
-            _stage_cols(c, c.mb(layer, "og"), K, sw, nsw, None, act, amx, parts)
+            og = c.mb(layer, "og")
+            if const_expr(codes):
+                _stage_codes(
+                    c, og, LY.OG_CODES, LY.og_code, partial(LY.og_scale, c.S), sw, nsw, act
+                )  # fmt: skip
+            else:
+                _stage_cols(c, og, K, sw, nsw, None, act, amx, parts)
             for _ in range_constexpr(_parts_barriers(sk, ks, relay)):
                 c.barrier()
             _mark(c, TL_CHAINED, (sw == 0) & (c.lane == 0))

@@ -95,6 +95,21 @@ class MonoBuild(msgspec.Struct, frozen=True):
     # SGLang's K / V cache is FP8 E4M3 (--kv-cache-dtype fp8_e4m3), one byte an element,
     # not bf16; the index keys (ring and compressed) are bf16 either way
     kv_fp8: bool = False
+    # where a launch reads the step its mailbox tags carry: "host" word 0 of the epoch
+    # buffer, which the host moves on (the stage tests); "own" the workgroup's own word
+    # (``layout.EPOCH_OWN``); "own_end" that too, and the workgroup moves its word on when
+    # it is done (the last launch of a step)
+    steps: str = "host"
+    # an MTP launch takes the addresses of its hidden states and token ids as launch
+    # arguments (h_in, launch_id), not from the pointer table: they may be new tensors in
+    # every step, and a graph capture cannot upload a table
+    mtp_args: bool = False
+    # The attention block's output ``og`` goes to out_proj as FP8 codes of its producers, not
+    # as bf16 (launches of 5 .. 16 rows; ``layout.og_codes``)
+    og_codes: bool = False
+    # The same for the attention mixer's output ``a.mixx``, the input of in_proj / qsa_proj
+    # (``layout.mixx_codes``)
+    mixx_codes: bool = False
 
     def __post_init__(self) -> None:
         kinds = self.layers
@@ -114,6 +129,10 @@ class MonoBuild(msgspec.Struct, frozen=True):
             raise ValueError(f"ring {self.ring}: SGLang's QSA pool has 4 or 8 slots")
         if self.mtp_index_stride and (self.first_src != "mtp" or self.plan != "qsa"):
             raise ValueError("MTP index sharing requires a QSA draft launch")
+        if self.steps not in ("host", "own", "own_end"):
+            raise ValueError(f"steps {self.steps!r}")
+        if self.mtp_args and self.first_src != "mtp":
+            raise ValueError("mtp_args is for an MTP launch")
 
     @property
     def layers(self) -> tuple:

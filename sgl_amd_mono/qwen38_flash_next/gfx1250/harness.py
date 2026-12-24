@@ -33,7 +33,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.compiler.jit_function import JitFunction
 from flydsl.expr import const_expr
-from flydsl.expr.typing import Int32, Int64
+from flydsl.expr.typing import Int64
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.epoch import kernel_symbol
@@ -111,7 +111,7 @@ def build_stage_kernel(
         ptab: Int64,
         scratch: Int64,
         epoch: Int64,
-        launch_id: Int32,
+        launch_id: Int64,  # an address with ``mtp_args``, as in the real launch
     ):
         _ = keyed
         with guard.scope(
@@ -145,7 +145,7 @@ def build_stage_kernel(
         ptab: Int64,
         scratch: Int64,
         epoch: Int64,
-        launch_id: Int32,
+        launch_id: Int64,  # an address with ``mtp_args``, as in the real launch
         stream: fx.Stream = fx.Stream(None),
     ):
         _ = keyed
@@ -228,7 +228,7 @@ class StageHost:
         self.scratch = torch.zeros(
             self.scratch_bytes // 4, dtype=torch.int32, device=self.dev
         )
-        self.epoch = torch.zeros(64, dtype=torch.int32, device=self.dev)
+        self.epoch = torch.zeros(LY.EPOCH_WORDS, dtype=torch.int32, device=self.dev)
         self.set_deadline(deadline_s)
         self.ptab = torch.zeros(
             (self.n_layers + 2) * LY.N_PTR, dtype=torch.int64, device=self.dev

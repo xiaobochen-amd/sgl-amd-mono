@@ -56,9 +56,10 @@ MARKS = [
 ]
 
 
-def make_key(R, dedup=True, map_i64=True):
+def make_key(R, dedup=True, map_i64=True, og_codes=True):
     """The launch build key of R requests x 4 tokens with the verify scratch strides of SGLang's
-    pools: the deduplicated conv window [rows, C, L + 2] (or the dense [rows, L, C, 3])."""
+    pools: the deduplicated conv window [rows, C, L + 2] (or the dense [rows, L, C, 3]).
+    ``og_codes``: ``og`` as FP8 codes where the launch's rows allow it, as the runner builds."""
     if dedup:
         iconv = ConvStrides(step=1, channel=L + 2, window=1, row=CONV_DIM * (L + 2))
     else:
@@ -73,6 +74,7 @@ def make_key(R, dedup=True, map_i64=True):
         iconv=iconv,
         issm_row=L * HV * DV * DK,
         ssm_bf16=True,
+        og_codes=og_codes,
     )
 
 
@@ -129,10 +131,12 @@ def _consumer(c, mode):
     if task >= PROD0:
         g = (task - PROD0) * THREADS + c.tid
         n_og, n_am = c.S * gdn_core.OG_PAIRS, c.S * gdn_core.CORE_TASKS
+        if const_expr(LY.og_codes(c.key)):  # the codes and the scales behind them
+            n_og, n_am = c.S * LY.OG_CODES + c.S, c.S * HV
         assert n_og <= 2 * (GRID - PROD0) * THREADS, c.S
         c.poll(
             [
-                (c.mb(0, "og"), 2 * g, 2, 2 * g < n_og),
+                (c.mb(0, "og"), 2 * g, 2, 2 * g < n_og),  # (n_og is even)
                 (c.mb(0, "og_amax"), g, 1, g < n_am),
             ]
         )
@@ -255,17 +259,27 @@ class CoreCase:
     # ---- outputs
     def outputs(self, step=None):
         """The stage's outputs as tensors; ``tags``: every pair carries the tag of ``step`` (default:
-        the current step)."""
+        the current step). With FP8 codes (``layout.og_codes``) ``og`` is the code words int32
+        [S, 1536], ``og_scale`` the rows' scales and ``og_amax`` the heads' maxima [S, 48]."""
         h, S, R = self.host, self.S, self.key.nreq
         tag = LY.launch_tag(h.step if step is None else step, 0)
         n = S * gdn_core.CORE_TASKS
         og, am = h.region(0, "og"), h.region(0, "og_amax")[:n]
         assert og.shape[0] == S * gdn_core.OG_PAIRS, og.shape
+        codes, scale = LY.og_codes(self.key), {}
+        if codes:
+            at = S * LY.OG_CODES
+            assert bool((og[at + S :, 1] != tag).all()), "a pair past the scales"
+            og, am = og[: at + S], am[: S * HV]
+            scale["og_scale"] = og[at:, 0].contiguous().view(torch.float32)
         win = self.icw[:R]
         if win.dim() == 4:  # dense [R, L, C, 3] -> the deduplicated row [R, C, L + 2]
             win = torch.cat([win[:, 0], win[:, 1:, :, 2].permute(0, 2, 1)], dim=-1)
         return {
-            "og": og[:, 0].contiguous().view(BF16).reshape(S, -1),
+            "og": og[:at, 0].contiguous().reshape(S, -1)
+            if codes
+            else og[:, 0].contiguous().view(BF16).reshape(S, -1),
+            **scale,
             "og_amax": am[:, 0].contiguous().view(torch.float32).reshape(S, -1),
             "snap": self.issm[:R],
             "win": win,

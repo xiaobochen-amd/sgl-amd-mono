@@ -243,7 +243,12 @@ class Ctx(Opaque):
         )
         self.M = LY.lds_map(self.S)
         self.h_in, self.h_out, self.ptab = h_in, h_out, ptab
-        self.scratch, self.epoch, self.launch_id = scratch, epoch, launch_id
+        self.scratch, self.epoch = scratch, epoch
+        # the MTP inputs' addresses; a draft step is one launch, launch 0
+        self.hin_addr = self.ids_addr = None
+        if key.mtp_args:
+            self.hin_addr, self.ids_addr, launch_id = h_in, launch_id, fx.Int32(0)
+        self.launch_id = launch_id = fx.Int32(launch_id)
         self.timeline = None  # set by a stamping build (harness)
         self.poll_mode = POLL_MODE  # how ``poll`` re-polls (a test may change it)
         lds = fx.SharedAllocator().allocate(Smem).peek()
@@ -273,9 +278,24 @@ class Ctx(Opaque):
         rank = (die == 1).select(x - 1, (x == 0).select(fx.Int32(0), x - 4))
         self.die = die
         self.dslot = die * LY.DIE_CTAS + (self.bid >> 3) * 4 + rank
-        # this launch's tag: word 0 of the guard block is the step epoch, which the
-        # host moves on after a step's last launch
-        self.step = uniform(bo.buffer_load(rsrc(epoch), 0, vec_width=1, dtype=T.i32))
+        # this launch's tag. The step is word 0 of the guard block, which the host moves
+        # on, or the workgroup's own word, which no other workgroup reads or writes: it
+        # can move on (``end_step``) while others of the launch have not started
+        if key.steps == "host":
+            self.step = uniform(
+                bo.buffer_load(rsrc(epoch), 0, vec_width=1, dtype=T.i32)
+            )
+        else:
+            self.own_step = LY.EPOCH_OWN + 2 * fx.Int32(fx.block_idx.x)
+            self.step = uniform(
+                bo.buffer_load(
+                    rsrc(epoch),
+                    self.own_step,
+                    vec_width=1,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )
         self.tag = self.step * LY.LAUNCH_SLOTS + launch_id + 1
 
     # ------------------------------------------------------------ ids
@@ -338,6 +358,20 @@ class Ctx(Opaque):
         rocdl.s_wait_dscnt(0)
         rocdl.s_barrier_signal(-1)
         rocdl.s_barrier_wait(-1)
+
+    @flyc.jit
+    def end_step(self):
+        """Move this workgroup's step on, as ``put`` stores a pair. Only behind a
+        ``barrier`` after the last use of ``tag``: its other waves have read the word by
+        then. Workgroup 0 keeps word 0 of the guard block in step, which only the fault
+        injection reads (``guard.armed``; a launch early at worst)."""
+        if self.tid0 == 0:
+            nxt = self.step + 1
+            pair = fx.Vector.from_elements([nxt, nxt], fx.Int32)
+            r = rsrc(self.epoch)
+            bo.buffer_store(pair, r, self.own_step, cache_modifier=CM_DEV)
+            if self.own_step == LY.EPOCH_OWN:
+                bo.buffer_store(nxt, r, 0, cache_modifier=CM_DEV)
 
     # ------------------------------------------------------------ placement
     def placed(self, base=0, mode="bid"):
@@ -623,7 +657,7 @@ class Ctx(Opaque):
         mamba slot, first sequence position; SC_PFX [R + 1] / SL_PFX [S + 1] prefix
         sums of the index-score tiles / select tasks; EMB_TOK [S] token ids (prelude
         and MTP launches). Reads G_POS, G_REQ, G_MAMBA_MAP, G_SEQ (``seq_p0``) and
-        G_INPUT_IDS of the global row."""
+        G_INPUT_IDS (not with ``mtp_args``) of the global row."""
         key, M, xi, tid = self.key, self.M, self.xi, self.tid
         NT, R, L = self.S, self.R, self.L
         r_pos = rsrc(self.gptr(LY.G_POS))
@@ -660,9 +694,8 @@ class Ctx(Opaque):
             fx.ptr_store(fx.Int32(p0), xi + (M.RQ_P0 + tid))
         if const_expr(key.prelude or key.first_src == "mtp"):
             if tid < NT:
-                tok = bo.buffer_load(
-                    rsrc(self.gptr(LY.G_INPUT_IDS)), tid * 2, vec_width=1, dtype=T.i32
-                )
+                ids = self.ids_addr if key.mtp_args else self.gptr(LY.G_INPUT_IDS)
+                tok = bo.buffer_load(rsrc(ids), tid * 2, vec_width=1, dtype=T.i32)
                 fx.ptr_store(fx.Int32(tok), xi + (M.EMB_TOK + tid))
         self.barrier()
         if tid == 0:

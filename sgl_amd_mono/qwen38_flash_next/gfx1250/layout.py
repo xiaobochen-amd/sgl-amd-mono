@@ -9,7 +9,8 @@ every activation mailbox is row-major [S][n], row t = request t // L, draft step
 t % L.
 
 The mailbox contract (``scratch_layout``: region names, sizes, order and meaning) is
-frozen: it is byte-identical to the gfx950 layout for every (n_layers, T, R). Host
+frozen: it is byte-identical to the gfx950 layout for every (n_layers, T, R), but for the
+claim counters (``CLAIMS``) at the end of a layer of 5 to 16 rows. Host
 code and every stage address a region by name only."""
 
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES, padded
 
 from .config import (
     FP8_BLOCK,
+    GDN_DV,
     GDN_HV,
     GDN_QKVZ,
     HC_DIM,
@@ -47,6 +49,20 @@ def check_target():
             "qwen38_flash_next/gfx1250 is laid out for 256 CTAs x 512 threads = 16 wave32; "
             f"this process has BLOCKS={BLOCKS} THREADS={THREADS} WAVES={WAVES} WAVE={WAVE}"
         )
+
+
+# ---------------------------------------------------------------- shares of the down tasks
+# by rank (stages/moe_down.py, "Shares by rank"): the shared expert's rows a task slot, and the
+# tasks that a die's first CTA gets above the mean and its last one below it
+SHARED_ROWS = 4
+RANK_RAMP = 4
+
+
+def down_ranked(T: int) -> bool:
+    """Whether a launch of T rows shares its down tasks out by the order in which the CTAs come
+    out of gate/up, not evenly. (The rows of 2 to 4 requests on gfx1250, whatever this process
+    targets: host code and tests lay the scratch out on a CPU, too.)"""
+    return 4 < T <= 16
 
 
 # ---------------------------------------------------------------- dies and placement
@@ -469,9 +485,15 @@ LAUNCH_SLOTS = 64  # tag = step * LAUNCH_SLOTS + launch_id + 1
 TL_POINTS = 48  # int64 stamps a CTA row of the G_TIMELINE buffer
 
 
+# the epoch buffer (int32 words): the guard block, and from EPOCH_OWN on a pair a
+# workgroup, its own copy of the step (``MonoBuild.steps``)
+EPOCH_OWN = 64
+EPOCH_WORDS = EPOCH_OWN + 2 * 256
+
+
 def launch_tag(step: int, launch_id: int) -> int:
-    """The mailbox tag of launch ``launch_id`` in step ``step`` (word 0 of the epoch
-    buffer): a pair is current when its tag word equals this."""
+    """The mailbox tag of launch ``launch_id`` in step ``step``: a pair is current when
+    its tag word equals this."""
     assert 0 <= launch_id < LAUNCH_SLOTS
     return step * LAUNCH_SLOTS + launch_id + 1
 
@@ -488,6 +510,67 @@ REGION_KINDS = {
     "gupart": "f32", "dpart": "f32", "h2": "bf16", "h2ssq": "f32", "mtp_h": "bf16",
     "mtp_ssq": "f32",
 }  # fmt: skip
+
+
+def og_codes(key) -> bool:
+    """Whether the launch of build key ``key`` hands ``og`` over as the FP8 codes out_proj
+    multiplies (``key.og_codes``, S = 5 .. 16 rows), instead of bf16 pairs that each of the
+    160 out_proj CTAs quantizes again. The region then holds (pairs, value and tag as ever):
+
+    * pair ``og_code(t, i)``: four E4M3 codes, elements 4 i .. 4 i + 3 of row t, the first
+      in the low byte;
+    * pair ``og_scale(S, t)``: the f32 scale of row t (``base.fp8_scale``).
+
+    A producer needs the row's max before it can quantize: ``og_amax`` holds the partials
+    the producers of a row exchange (GDN core: pair ``t * GDN_HV + hv``, a head's max;
+    QSA merge: ``t * 32 + task``), and out_proj does not read it."""
+    return key.og_codes and 4 < key.nreq * key.ntok <= 16
+
+
+OG_CODES = GDN_HV * GDN_DV // 4  # code pairs a row of ``og``
+
+
+def og_code(t, i):
+    """The pair of ``og`` with elements 4 i .. 4 i + 3 of row t as FP8 codes."""
+    return t * OG_CODES + i
+
+
+def og_scale(S, t):
+    """The pair of ``og`` with the FP8 scale of row t."""
+    return S * OG_CODES + t
+
+
+def mixx_codes(key) -> bool:
+    """Whether the launch of build key ``key`` hands a layer's ``a.mixx`` over as the FP8 codes
+    in_proj / qsa_proj multiply (``key.mixx_codes``, the rows of ``og_codes``). Pairs:
+
+    * ``mixx_code(t, i)``: the codes of columns 4 i .. 4 i + 3 of row t, the first in the
+      low byte;
+    * ``mixx_scale(S, t)``: the f32 scale of row t;
+    * ``mixx_amax(S, t, u)``: up task u's max |x| of row t, which the mixer's up tasks
+      exchange (from an even pair on: they load two at once).
+
+    ``m.mixx`` and the final mixer's output stay bf16."""
+    return key.mixx_codes and 4 < key.nreq * key.ntok <= 16
+
+
+MIXX_CODES = HIDDEN // 4  # code pairs a row of ``a.mixx``
+MIX_UPS = 40  # up tasks of a mixer site (``mix.UP_TASKS``)
+
+
+def mixx_code(t, i):
+    """The pair of ``a.mixx`` with columns 4 i .. 4 i + 3 of row t as FP8 codes."""
+    return t * MIXX_CODES + i
+
+
+def mixx_scale(S, t):
+    """The pair of ``a.mixx`` with the FP8 scale of row t."""
+    return S * MIXX_CODES + t
+
+
+def mixx_amax(S, t, u):
+    """The pair of ``a.mixx`` with up task u's max |x| of row t."""
+    return S * (MIXX_CODES + 2) + t * MIX_UPS + u
 
 
 def region_kind(name: str) -> str:
@@ -553,6 +636,13 @@ def region_pairs(T: int, R: int = 1) -> list:
     return out
 
 
+# A layer's claim counters (int32, one a die, each on cache lines of its own; not tagged pairs): every CTA of
+# the die adds one a launch. Zero at first, never reset: a launch adds ``DIE_CTAS``, so the counts of a launch
+# are consecutive and distinct modulo ``DIE_CTAS`` from any start.
+CLAIMS = "dclaim"
+CLAIM_STRIDE = 256
+
+
 def scratch_layout(n_layers: int, T: int, R: int = 1):
     """Byte offsets of every tagged-pair mailbox, one region per (layer, stage), and
     the total size. T = rows, R = requests. Region ``"L<layer>.<name>"`` holds pairs
@@ -565,4 +655,8 @@ def scratch_layout(n_layers: int, T: int, R: int = 1):
         for name, pairs in per_layer:
             regions[f"L{layer}.{name}"] = off
             off += padded(pairs * 8, 256)
+        # (inside the layer's block: launches of 3 and of 4 layers share a buffer)
+        if down_ranked(T):
+            regions[f"L{layer}.{CLAIMS}"] = off
+            off += DIES * CLAIM_STRIDE
     return regions, off

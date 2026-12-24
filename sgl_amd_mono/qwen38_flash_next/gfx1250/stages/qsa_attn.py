@@ -28,7 +28,9 @@ o (fp32 pairs, 8 B a (head, dim) and chunk):
   transposed: lane (n, h) gets column n of rows 8 h .. 8 h + 7), issued as soon as ``sel``
   is there; ``O = P V`` per chunk, scaled by ``2^(m_c - ref)``; the waves' partials meet
   in LDS, where 8 waves sum them, divide, apply the gate and publish ``og`` and the
-  task's max |og| (``og_amax``: 32 producers a row, ``OG_AMAX_PARTS``).
+  task's max |og| (``og_amax``: 32 producers a row, ``OG_AMAX_PARTS``). With
+  ``layout.og_codes`` they publish their max first, wait for the row's 32 and publish
+  ``og`` as FP8 codes (``_merge_codes``).
 * The row's local tokens (its tail and the tokens of this step, at most ``NLOC``) are one
   more chunk that every merge task computes itself (a 16 x 16 tile; K from ``kvnew`` for
   this step's tokens, never from the pool, which the prep stage's stores may not have
@@ -75,6 +77,7 @@ from sgl_amd_mono.common.ops import (
     rsrc,
     uniform,
     wave_max,
+    wave_umax,
     wmma_bf16,
     xshfl,
 )
@@ -82,7 +85,7 @@ from sgl_amd_mono.common.plan import THREADS, WAVES, kernel_sources
 from sgl_amd_mono.common.sync import _spin
 
 from .. import layout as LY
-from ..base import fp8_bf16x8
+from ..base import fp8_bf16x8, fp8_quant4, fp8_scale
 
 SOURCES = kernel_sources(__name__)
 
@@ -843,6 +846,35 @@ def _merge_local(c, layer, rw, pk, lm, qb):
 
 
 @flyc.jit
+def _merge_codes(c, layer, t, pk, lm, hq, yb):
+    """Waves 0 .. 7, behind the barrier that follows their ``AMX`` stores: ``og`` as FP8 codes
+    (``layout.og_codes``). ``yb``: the lane's output, head ``hq`` of the task's KV head, dim n =
+    lane % 16 of its 16, rounded to bf16. The row's scale takes the maxima of its 32 merge
+    tasks: this task's is published first, and the 32 run in the same round on 32 CTAs, so
+    the wait cannot deadlock. The code is that of ``per_token_group_quant_fp8`` on the bf16
+    values; no clamp, as every |v| is at most the row's max."""
+    og = c.mb(layer, "og")
+    n = c.m
+    # dims n .. n + 3 for the lanes that publish (n % 4 = 0), read while every lane is active
+    yb1 = xshfl(yb, 1)
+    quad = [yb, yb1, xshfl(yb, 2), xshfl(yb1, 2)]
+    if (c.wave == 0) & (c.lane == 0):
+        am = _ld8(c.xs + (c.M.W0 + lm.AMX))
+        task = fx.max(fx.max(am[0], am[1]), fx.max(am[2], am[3]))
+        task = fx.max(task, fx.max(fx.max(am[4], am[5]), fx.max(am[6], am[7])))
+        c.put(c.mb(layer, "og_amax"), t * OG_AMAX_PARTS + pk, task, split=False)
+    part = c.poll([(c.mb(layer, "og_amax"), t * OG_AMAX_PARTS + c.lane, 1)])[0][0]
+    scale, inv = fp8_scale(wave_umax(part).bitcast(fx.Float32))
+    code = fp8_quant4(quad, inv, clamp=False)
+    head, dt = (pk // DTILES) * HPK + hq, pk % DTILES
+    if (hq < HPK) & (n % 4 == 0):  # at most 8 lanes x 8 B
+        i = head * (HD // 4) + dt * 4 + n // 4
+        c.put(og, LY.og_code(t, i), code, split=False)
+    if (pk == 0) & (c.wave == 0) & (c.lane == 0):
+        c.put(og, LY.og_scale(c.S, t), scale, split=False)
+
+
+@flyc.jit
 def _merge_close(c, layer, rw, pk, lm, vt, hook):
     """From the chunks' (m, l) pairs to ``og``: P of the wave's two chunks, O = P V scaled to
     the row's max, the waves' partials met in LDS, the division, the gate, ``og`` and the
@@ -852,6 +884,7 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
     t = rw.t
     kvh, dt = pk // DTILES, pk % DTILES
     part = c.mb(layer, "part")
+    codes = LY.og_codes(c.key)
     # ---- the wave's two chunks: (m, l) of the KV head's 12 heads (lane = chunk * 16 + head) -> the table
     ci, hd = lane // 16, lane % 16
     # the row's P words of (chunk 2 w, the KV head)
@@ -955,7 +988,12 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
         y = fx.Float32(o.to(fx.BFloat16)) * fx.ptr_load(
             xs + (W0 + lm.GT + lane * 8 + wave)
         )
-        yb = fx.Float32(y.to(fx.BFloat16))
+        if const_expr(codes):
+            # the instruction itself: LLVM fuses a cast that is the only use of ``y`` with the
+            # multiply (``v_fma_mixlo_bf16``: rounded once, where SGLang rounds twice)
+            yb = bf2_f32(fx.Int32(rocdl.cvt_pk_bf16_f32(y, y)))[0]
+        else:
+            yb = fx.Float32(y.to(fx.BFloat16))
         amax = wave_max((hq < HPK).select(fx.max(yb, -yb), fx.Float32(0.0)))
         # the pair (dim n, n + 1) of an even lane: its neighbour's value, read while every lane is
         # active (a cross-lane read under a lane mask sees only the masked lanes)
@@ -963,26 +1001,34 @@ def _merge_close(c, layer, rw, pk, lm, vt, hook):
         if const_expr(hook is not None):
             _pin([pair])
             hook(c, 7)
-        if (hq < HPK) & (m % 2 == 0):
-            c.put(
-                c.mb(layer, "og"),
-                t * (QH * HD // 2) + (kvh * HPK + hq) * (HD // 2) + dt * 8 + m // 2,
-                pair,
-                split=False,  # at most 16 lanes x 8 B
-            )
+        if const_expr(not codes):
+            if (hq < HPK) & (m % 2 == 0):
+                c.put(
+                    c.mb(layer, "og"),
+                    t * (QH * HD // 2) + (kvh * HPK + hq) * (HD // 2) + dt * 8 + m // 2,
+                    pair,
+                    split=False,  # at most 16 lanes x 8 B
+                )
         if lane == 0:
             fx.ptr_store(amax, xs + (W0 + lm.AMX + wave))
-    c.barrier()
-    if wave == 0:
-        if lane == 0:
-            am = _ld8(xs + (W0 + lm.AMX))
-            a4 = [fx.max(am[2 * i], am[2 * i + 1]) for i in range(4)]
-            c.put(
-                c.mb(layer, "og_amax"),
-                t * OG_AMAX_PARTS + pk,
-                fx.max(fx.max(a4[0], a4[1]), fx.max(a4[2], a4[3])),
-                split=False,
-            )
+        if const_expr(codes):
+            c.barrier()
+            _merge_codes(c, layer, t, pk, lm, hq, yb)
+    if const_expr(codes):
+        if wave >= 8:
+            c.barrier()
+    else:
+        c.barrier()
+        if wave == 0:
+            if lane == 0:
+                am = _ld8(xs + (W0 + lm.AMX))
+                a4 = [fx.max(am[2 * i], am[2 * i + 1]) for i in range(4)]
+                c.put(
+                    c.mb(layer, "og_amax"),
+                    t * OG_AMAX_PARTS + pk,
+                    fx.max(fx.max(a4[0], a4[1]), fx.max(a4[2], a4[3])),
+                    split=False,
+                )
     if const_expr(hook is not None):
         hook(c, 4)
 

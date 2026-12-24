@@ -154,7 +154,8 @@ launches use **tagged-pair mailboxes** (`put` / `poll` in `kernel.py`):
 - The tag identifies the step and the launch: `tag = step * LAUNCH_SLOTS + launch_id + 1` (`LAUNCH_SLOTS = 64`),
   where `step` is word 0 of the epoch buffer, which the host increments after each step. A pair from an earlier step
   or launch therefore never looks current, so the scratch never needs to be cleared, and one scratch serves every
-  batch size.
+  batch size. On gfx1250 there is no increment to launch: every CTA has a step word of its own in the epoch buffer,
+  which it reads when it starts and increments at the end of a step's last launch.
 - A consumer loads the pairs it needs (in batches of up to 24, fewer in register-tight stages) and re-polls until all
   their tags are current, then uses the values. It waits only for its own inputs, not for the whole previous stage.
 - Stores and loads use a device-scope cache policy, so producer and consumer meet in L2 rather than in a CU's

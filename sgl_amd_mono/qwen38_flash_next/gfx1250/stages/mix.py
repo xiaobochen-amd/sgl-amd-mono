@@ -81,7 +81,9 @@ Private layout of the site's mailbox regions (frozen sizes, ``layout.region_pair
 * ``injp`` [10][S][4] pairs: slot s < 3 = fp32 inject partial of branch s, pair
   ``(s S + t) 4 + b``; slot 9 = the combine gate ``(9 S + t) 4 + b`` (fp32):
   ``combine_rows`` polls one pair a thread for it.
-* ``mixx`` [S][1280] bf16 pairs: the block input x (the site's output).
+* ``mixx`` [S][1280] bf16 pairs: the block input x (the site's output). With
+  ``layout.mixx_codes`` site "a" of a layer publishes x as FP8 codes and scales instead
+  (``_up_codes``).
 """
 
 from math import gcd
@@ -109,8 +111,11 @@ from ..base import (
     WAVE,
     WAVES,
     bf2_f32,
+    bf16_mag,
     bf16_pair,
     bf16_round,
+    fp8_quant4,
+    fp8_scale,
     fresh,
     h_quads,
     h_words,
@@ -124,6 +129,7 @@ from ..base import (
     uniform,
     unit_bf16,
     wave_sum,
+    wave_umax,
     xred,
     xshfl,
 )
@@ -231,6 +237,9 @@ def mix_geom(S: int, inject: bool = True, tiles: int = 1) -> SimpleNamespace:
     # read one address, which the LDS serves one lane at a time)
     rows = WAVES * g.NCT
     g.RSTD = LY.RED_SLOTS * LY.RED_SLOT  # rstd of the task's branch [S][32 lanes] f32
+    # an up task has no rstd there; ``_up_codes``: the waves' max |x| [16 rows][16], 1 / scale [16]
+    g.UMAX = g.RSTD
+    g.UINV = g.UMAX + WAVES * WAVES
     g.HN = g.RSTD + WAVE * LY.MAX_T  # a normed branch [rows][2560] bf16 (down tasks)
     g.HN_STRIDE = LY.act_stride(KSL)
     g.TACT = g.HN + rows * g.HN_STRIDE  # tt [rows][320] bf16 (up tasks)
@@ -871,11 +880,54 @@ def _up_stage_tt(c, g, mixd, tl, tlp):
 
 
 @flyc.jit
-def _up_finish(c, g, mixx, x_out, units, hn, cg, wlive):
+def _up_codes(c, g, mixx, u, cg, wlive, x):
+    """The wave's 4 columns ``x`` (lane (n, h): row n, for both h) -> ``a.mixx`` as FP8 codes
+    (``layout.mixx_codes``): one pair a row. A row's scale needs the maxima of the site's 40
+    up tasks: the waves leave theirs in LDS, wave t reduces row t and publishes the task's
+    partial, and only then waits for the row's 40. An up task waits for nothing else of
+    another up task, so that cannot deadlock. Two LDS barriers, for every wave.
+
+    The code is that of ``per_token_group_quant_fp8`` on the bf16 values; no clamp, as every
+    |x| is at most the row's max."""
+    assert UP_TASKS == LY.MIX_UPS and UP_TASKS % 2 == 0
+    S, n = g.S, c.m
+    words = [
+        bf16_pair(x[0], x[1]).bitcast(fx.Int32),
+        bf16_pair(x[2], x[3]).bitcast(fx.Int32),
+    ]
+    mag = fx.max(bf16_mag(words[0]), bf16_mag(words[1])) << 16  # (as fp32 bits)
+    if (n < S) & (c.h == 0):
+        fx.ptr_store(
+            wlive.select(mag, fx.Int32(0)), c.xi + (g.UMAX + n * WAVES + c.wave)
+        )
+    c.barrier()
+    if c.wave < S:
+        t = g.T0 + c.wave
+        own = wave_umax(fx.ptr_load(c.xi + (g.UMAX + c.wave * WAVES + n)))
+        if c.lane == 0:
+            c.put(mixx, LY.mixx_amax(g.ROWS, t, u), own, split=False)
+        half = UP_TASKS // 2
+        at = LY.mixx_amax(g.ROWS, t, fx.min(c.lane, half - 1) * 2)
+        part = c.poll([(mixx, at, 2, c.lane < half)])[0]
+        top = wave_umax(fx.max(part[0], part[1]))
+        scale, inv1 = fp8_scale(top.bitcast(fx.Float32))
+        if c.lane == 0:
+            fx.ptr_store(inv1, c.xs + (g.UINV + c.wave))
+        if (u == 0) & (c.lane == 0):
+            c.put(mixx, LY.mixx_scale(g.ROWS, t), scale, split=False)
+    c.barrier()
+    inv = fx.ptr_load(c.xs + (g.UINV + fx.min(n, S - 1)))
+    code = fp8_quant4([v for w in words for v in bf2_f32(w)], inv, clamp=False)
+    if wlive & (n < S) & (c.h == 0):  # at most 16 lanes x 8 B
+        c.put(mixx, LY.mixx_code(g.T0 + n, cg), code, split=False)
+
+
+@flyc.jit
+def _up_finish(c, g, mixx, x_out, units, hn, u, cg, wlive, codes):
     """The up projection of the wave's 4 columns x 4 branches (10 chained WMMAs), the
     sigmoid gate, the product with hn and the branch mean, all in the wave: lane
     (n, h) holds row t = n of branches 2 h (accumulator VGPRs 0..3) and 2 h + 1
-    (4..7), lane ^ 16 the other two branches. Lanes h = 0 publish."""
+    (4..7), lane ^ 16 the other two branches. Lanes h = 0 publish (``codes``: ``_up_codes``)."""
     S, nct = g.S, g.NCT
     j0 = cg * UP_COLS
     acc = _chain(c, [units], nct)[0]
@@ -887,16 +939,20 @@ def _up_finish(c, g, mixx, x_out, units, hn, cg, wlive):
             p1 = sigmoid(acc[ct][UP_COLS + e]) * hn[ct][1][e]
             s2 = p0 + p1
             part.append((s2 + xshfl(s2, 16)) * (1.0 / HC))
-        if wlive & (t < S) & (c.h == 0):
-            for e in range_constexpr(UP_COLS // 2):
-                i = (g.T0 + t) * (HIDDEN // 2) + j0 // 2 + e
-                c.put_bf(mixx, i, part[2 * e], part[2 * e + 1], False)
-                if const_expr(x_out is not None):
-                    bo.buffer_store(
-                        bf16_pair(part[2 * e], part[2 * e + 1]).bitcast(fx.Int32),
-                        rsrc(x_out),
-                        i,
-                    )
+        if const_expr(codes):
+            assert nct == 1 and x_out is None and S <= WAVES
+            _up_codes(c, g, mixx, u, cg, wlive, part)
+        else:
+            if wlive & (t < S) & (c.h == 0):
+                for e in range_constexpr(UP_COLS // 2):
+                    i = (g.T0 + t) * (HIDDEN // 2) + j0 // 2 + e
+                    c.put_bf(mixx, i, part[2 * e], part[2 * e + 1], False)
+                    if const_expr(x_out is not None):
+                        bo.buffer_store(
+                            bf16_pair(part[2 * e], part[2 * e + 1]).bitcast(fx.Int32),
+                            rsrc(x_out),
+                            i,
+                        )
 
 
 @flyc.jit
@@ -912,7 +968,9 @@ def _mix_up(c, g, layer, hc, src, p_norm, p_up, x_out, u, tl, tlp):
     _up_stage_tt(c, g, mixd, tl, tlp)
     if const_expr(TL_TT in tlp):
         c.stamp(tl + TL_TT)
-    _up_finish(c, g, mixx, x_out, units, hn, cg, wlive)
+    # a layer's block input for the FP8 projections; the final mixer's goes to ``x_out``
+    codes = LY.mixx_codes(c.key) and hc == "a" and x_out is None
+    _up_finish(c, g, mixx, x_out, units, hn, u, cg, wlive, codes)
     if const_expr(TL_X in tlp):
         c.stamp(tl + TL_X)
 
@@ -960,7 +1018,8 @@ def stage_mix(
 ):
     """The HC mixer site ``hc`` ("a" / "m") of pointer-table row ``layer``:
     x[t] = mean_b sigmoid(W_up silu(W_down hn[t] / 4))_b * hn[t]_b -> mailbox
-    ``<hc>.mixx`` [S][2560] (bf16 pairs), and the combine gate of the site's later
+    ``<hc>.mixx`` [S][2560] (bf16 pairs; or FP8 codes: ``layout.mixx_codes``), and the
+    combine gate of the site's later
     ``combine_rows`` -> ``<hc>.injp`` slot 9.
 
     ``src``: the residual streams, ``(kind, addr, ssq_kind, ssq_addr, nparts)`` (kind

@@ -19,7 +19,14 @@ def test_scratch_layout_is_the_gfx950_contract(n_layers, T, R):
         from sgl_amd_mono.qwen38_flash_next.gfx950 import layout as L9
     except AssertionError:
         pytest.skip("gfx950's layout imports only in a gfx950 process")
-    assert LY.scratch_layout(n_layers, T, R) == L9.scratch_layout(n_layers, T, R)
+    (ours, end), (theirs, end9) = (m.scratch_layout(n_layers, T, R) for m in (LY, L9))
+    # but for the claim counters, which end every layer of 5 to 16 rows
+    claims = [n for n in ours if n.endswith(LY.CLAIMS)]
+    extra = LY.DIES * LY.CLAIM_STRIDE if claims else 0
+    assert bool(claims) == LY.down_ranked(T) and end == end9 + extra * len(claims)
+    assert {
+        n: o - extra * int(n[1:].split(".")[0]) for n, o in ours.items() if n not in claims
+    } == theirs  # fmt: skip
     for name in ("N_PTR", "LAUNCH_SLOTS", "IP_ROWS", "QP_ROWS", "NPART", "SEL_STRIDE"):
         assert getattr(LY, name) == getattr(L9, name), name
     same = [n for n in dir(L9) if n.startswith(("P_", "G_")) and n.isupper()]
@@ -29,6 +36,7 @@ def test_scratch_layout_is_the_gfx950_contract(n_layers, T, R):
 @pytest.mark.parametrize("n_layers,T,R", SHAPES)
 def test_scratch_regions_are_named_ordered_and_disjoint(n_layers, T, R):
     regions, total = LY.scratch_layout(n_layers, T, R)
+    regions = {n: o for n, o in regions.items() if not n.endswith(f".{LY.CLAIMS}")}
     pairs = dict(LY.region_pairs(T, R))
     assert total % 256 == 0 and len(regions) == n_layers * len(pairs)
     spans = sorted(
@@ -43,6 +51,23 @@ def test_scratch_regions_are_named_ordered_and_disjoint(n_layers, T, R):
             "ple_kv", "ple_h", "ple_ssq", "mtp_h", "mtp_ssq"]  # fmt: skip
     have = {n.rsplit(".", 1)[-1] for n in pairs}
     assert set(want) <= have and ("gupart" in have) == (T > 28)
+
+
+@pytest.mark.parametrize("T,R", [(8, 2), (12, 3), (16, 4)])
+def test_the_claim_counters_have_cache_lines_of_their_own(T, R):
+    """Two counters a layer, a die's on lines nothing else of the layer uses, at the same place in every launch of the
+    width (launches of 3 and 4 layers share a buffer: a counter is no tagged pair)."""
+    size = {n: 8 * p for n, p in LY.region_pairs(T, R)} | {
+        LY.CLAIMS: LY.DIES * LY.CLAIM_STRIDE
+    }
+    longest, total = LY.scratch_layout(6, T, R)
+    spans = sorted((o, o + size[n.split(".", 1)[1]]) for n, o in longest.items())
+    assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:])) and spans[-1][1] <= total
+    for i in range(6):
+        assert longest[f"L{i}.{LY.CLAIMS}"] % 256 == 0 and LY.CLAIM_STRIDE % 128 == 0
+    for n_layers in (3, 5):
+        regions = LY.scratch_layout(n_layers, T, R)[0]
+        assert all(longest[n] == o for n, o in regions.items())
 
 
 def test_die_slots_and_placement_modes():

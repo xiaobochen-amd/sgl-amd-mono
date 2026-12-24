@@ -30,7 +30,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr
-from flydsl.expr.typing import Int32, Int64
+from flydsl.expr.typing import Int64
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.epoch import kernel_symbol
@@ -278,6 +278,10 @@ def build_qwen38_flash_next_kernel(
     table has one row per layer plus a global row (and the final mixer's row after it
     in a ``final_mix`` launch).
 
+    The launcher takes (h_in, h_out, ptab, scratch, epoch, launch_id). With
+    ``key.mtp_args`` h_in is the address of the hidden states and launch_id that of the
+    token ids.
+
     ``stamps`` (measurements; None in serving): thread 0 of every CTA stores the 100 MHz
     clock at marks ``stamps .. stamps + TL_POINTS - 1`` of ``launch_marks(key)`` into
     row ``bid`` of the G_TIMELINE buffer. ``over`` (measurements): changes to the
@@ -302,7 +306,7 @@ def build_qwen38_flash_next_kernel(
         ptab: Int64,
         scratch: Int64,
         epoch: Int64,
-        launch_id: Int32,
+        launch_id: Int64,
     ):
         _ = keyed
         with guard.scope(
@@ -334,6 +338,8 @@ def build_qwen38_flash_next_kernel(
                 c.barrier()
                 c.timeline = None
                 c.fresh()
+            if const_expr(key.steps == "own_end"):
+                c.end_step()  # behind the last stage's barrier
             mark("end")
         if const_expr(code_kb):
             pad_code(code_kb + 4)
@@ -345,7 +351,7 @@ def build_qwen38_flash_next_kernel(
         ptab: Int64,
         scratch: Int64,
         epoch: Int64,
-        launch_id: Int32,
+        launch_id: Int64,
         stream: fx.Stream = fx.Stream(None),
     ):
         _ = keyed

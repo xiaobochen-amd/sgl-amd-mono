@@ -61,13 +61,16 @@ OUT_TILES = HIDDEN // 16  # 160 block-output row tiles
 PROBE_WAVES = 16
 
 
-def key(S: int, first_src: str = "global", prelude: bool = False) -> MonoBuild:
+def key(
+    S: int, first_src: str = "global", prelude: bool = False, codes: bool = False
+) -> MonoBuild:
     """The launch key of S rows: S / 4 requests x 4 tokens (a verify, a draft extend),
-    or S requests x 1 token (a draft decode) when S is not a multiple of 4."""
+    or S requests x 1 token (a draft decode) when S is not a multiple of 4. ``codes``:
+    ``a.mixx`` as FP8 codes (``layout.mixx_codes``)."""
     nreq, ntok = (S // 4, 4) if S % 4 == 0 else (S, 1)
     return MonoBuild(
-        plan="gdn,gdn", nreq=nreq, ntok=ntok, first_src=first_src, prelude=prelude
-    )
+        plan="gdn,gdn", nreq=nreq, ntok=ntok, first_src=first_src, prelude=prelude, mixx_codes=codes
+    )  # fmt: skip
 
 
 def src_of(c, kind: str):
@@ -99,10 +102,16 @@ def _site_args(site: str):
 
 
 def build_mix(
-    S: int, kind: str = "mb", site: str = "a", base: int = 0, stamps: bool = False, **kw
+    S: int,
+    kind: str = "mb",
+    site: str = "a",
+    base: int = 0,
+    stamps: bool = False,
+    codes: bool = False,
+    **kw,
 ):
-    """``stage_mix`` alone: the site's inputs come from the host. ``kw``: further
-    ``stage_mix`` options."""
+    """``stage_mix`` alone: the site's inputs come from the host. ``codes``: the launch hands
+    ``a.mixx`` over as FP8 codes. ``kw``: further ``stage_mix`` options."""
     row, hc, pn, pd, pu, pi = _site_args(site)
     opts = "".join(f"_{k}{int(v)}" for k, v in sorted(kw.items()))
 
@@ -115,9 +124,9 @@ def build_mix(
         stage_mix(c, row, hc, src, pn, pd, pu, pi, x_out=x_out, base=base, **kw)
 
     return build_stage_kernel(
-        key(S, "embed" if kind == "embed" else "global", kind == "embed"),
+        key(S, "embed" if kind == "embed" else "global", kind == "embed", codes),
         body,
-        name=f"mix_{site}_{kind}_b{base}{opts}",
+        name=f"mix_{site}_{kind}_b{base}{opts}{'_codes' if codes else ''}",
         prologue=kind == "embed",
         stamps=stamps,
     )

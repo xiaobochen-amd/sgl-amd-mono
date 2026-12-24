@@ -44,7 +44,7 @@ tile rg of both GEMMs, so the sum needs no hand-off:
   tile's sum of squares -> ``mtp_ssq`` f32 [S][4][160].
 
 Pointers (global row): G_EMBED_W bf16 [vocab, 2560] (under 2 GiB), G_MTP_HIN bf16
-[S, 10240],
+[S, 10240] (with ``mtp_args`` a launch argument),
 G_MTP_PE / G_MTP_PH the two norm weights (bf16 [2560] / [10240]), G_MTP_FCE /
 G_MTP_FCH fc_embedding.weight / fc_hidden.weight bf16 [2560, 2560] row-major (or
 their ``ple.pack_bf16_tiles`` copies). Needs the launch prologue (LDS ``EMB_TOK``:
@@ -452,6 +452,10 @@ def _fuse_rows(c, g, ws, rg, part, rows, clamp, marks):
                 c.put(c.mb(0, "mtp_ssq"), at, ss, split=False)
 
 
+def _hin_addr(c):
+    return c.hin_addr if c.key.mtp_args else c.gptr(LY.G_MTP_HIN)
+
+
 @flyc.jit
 def _mtp_fusion(c, base, mode, rstd_out, tune):
     S = c.S
@@ -462,7 +466,7 @@ def _mtp_fusion(c, base, mode, rstd_out, tune):
             _chunk_geom(c, t0, min(CHUNK_ROWS, S - t0))
             for t0 in range(0, S, CHUNK_ROWS)
         ]
-        emb_addr, hin_addr = c.gptr(LY.G_EMBED_W), c.gptr(LY.G_MTP_HIN)
+        emb_addr, hin_addr = c.gptr(LY.G_EMBED_W), _hin_addr(c)
         pe_addr, ph_addr = c.gptr(LY.G_MTP_PE), c.gptr(LY.G_MTP_PH)
         fce_addr, fch_addr = c.gptr(LY.G_MTP_FCE), c.gptr(LY.G_MTP_FCH)
 
@@ -597,7 +601,7 @@ def _mtp_fusion_spin(c, base, mode, rstd_out, tune):
             fx.ptr_store(fx.Int32(0), c.xi + READY)
             c.barrier()
         NRE, NRH = -(-n_ewr // WAVES), -(-n_hwr // WAVES)  # rounds a wave
-        emb_addr, hin_addr = c.gptr(LY.G_EMBED_W), c.gptr(LY.G_MTP_HIN)
+        emb_addr, hin_addr = c.gptr(LY.G_EMBED_W), _hin_addr(c)
         pe_addr, ph_addr = c.gptr(LY.G_MTP_PE), c.gptr(LY.G_MTP_PH)
         fce_addr, fch_addr = c.gptr(LY.G_MTP_FCE), c.gptr(LY.G_MTP_FCH)
 

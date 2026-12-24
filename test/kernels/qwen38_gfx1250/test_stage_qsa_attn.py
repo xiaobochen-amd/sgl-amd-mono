@@ -149,6 +149,50 @@ def test_og_matches_the_references_eager_and_in_a_graph(
     assert not torch.equal(og3, og)
 
 
+@needs_gpu
+@kv_dtypes
+@pytest.mark.parametrize(
+    "name,contexts,pads,big,qscale",
+    [c for c in CASES if len(c[1]) + c[2] > 1],
+    ids=[c[0] for c in CASES if len(c[1]) + c[2] > 1],
+)
+def test_og_as_fp8_codes(name, contexts, pads, big, qscale, kv_fp8):
+    """``layout.og_codes`` (S = 8, 12, 16): the codes and scales are the quantization
+    (``per_token_group_quant_fp8``'s rule) of the bf16 ``og`` the other build publishes on the
+    same inputs, bit for bit, eager and in graph replays; ``og_amax`` is the same."""
+    from qwen38_gfx1250.reference import fp8_codes_ref
+    from s8 import fixture as F
+    from s8 import runner as RN
+
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+
+    cs = _case(contexts, pads, big, qscale, kv_fp8=kv_fp8)
+    F.poison_new_slots(cs)
+    plain = RN.Bound(cs)
+    og, amax = plain.outputs(plain.run(_launch(cs.R, kv_fp8=kv_fp8)))
+    want = fp8_codes_ref(og.reshape(cs.S, -1))
+    b = RN.Bound(cs, og_codes=True)
+    launch = _launch(cs.R, kv_fp8=kv_fp8, og_codes=True)
+
+    def check(tag, what):
+        codes, scale = b.codes(tag)
+        assert torch.equal(scale, want[1]), f"{name} {what}: scales"
+        assert torch.equal(codes, want[0]), f"{name} {what}: codes"
+        assert bool((b.amax_tags == tag).all()), f"{name} {what}: og_amax not written"
+        assert torch.equal(b.amax.view(cs.S, -1).cpu(), amax), f"{name} {what}: og_amax"
+
+    check(b.run(launch), "eager")
+    h = b.host
+    graph = h.capture(
+        launch, before=lambda: b.publish(tag=h.tag_dev()), after=b.collect
+    )
+    for i in range(3):
+        step = h.step
+        graph.replay()
+        torch.cuda.synchronize()
+        check(LY.launch_tag(step, 0), f"replay {i}")
+
+
 # ---------------------------------------------------------------- SGLang's recorded steps (B2's fixtures and oracle)
 ORACLE = [
     (name, kind)
@@ -336,7 +380,8 @@ def test_task_maps_cover_every_task_once_on_one_die_a_row():
 
 @needs_gfx1250_compiler
 def test_code_has_no_spills_and_fits_the_registers():
-    """The launches of 1 to 4 requests on either K / V pool: at most 256 VGPRs, nothing spilled to scratch memory."""
+    """The launches of 1 to 4 requests on either K / V pool, ``og`` as bf16 and as FP8 codes: at
+    most 256 VGPRs, nothing spilled to scratch memory."""
     import inspect
     import itertools
     import re
@@ -346,8 +391,12 @@ def test_code_has_no_spills_and_fits_the_registers():
     import flydsl.compiler as flyc
     import flydsl.expr as fx
 
-    for R, kv_fp8 in itertools.product((1, 2, 3, 4), (False, True)):
-        launch = _launch(R, kv_fp8=kv_fp8)
+    for R, kv_fp8, codes in itertools.product(
+        (1, 2, 3, 4), (False, True), (False, True)
+    ):
+        if codes and R == 1:
+            continue  # bf16 all the same
+        launch = _launch(R, kv_fp8=kv_fp8, og_codes=codes)
         names = [n for n in inspect.signature(launch.func).parameters if n != "stream"]
         cf = flyc.compile(
             launch, *([0] * len(names)), fx.Stream(None), compile_only=True
@@ -368,7 +417,7 @@ def test_code_has_no_spills_and_fits_the_registers():
             k: int(re.search(rf"\.{k}:\s+(\d+)", notes).group(1))
             for k in ("vgpr_count", "vgpr_spill_count", "private_segment_fixed_size")
         }
-        print(f"R={R} kv_fp8={kv_fp8}", got)
+        print(f"R={R} kv_fp8={kv_fp8} og_codes={codes}", got)
         assert (
             got["vgpr_count"] <= 256
             and got["vgpr_spill_count"] == 0

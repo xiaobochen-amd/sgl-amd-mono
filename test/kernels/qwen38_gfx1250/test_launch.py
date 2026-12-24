@@ -26,6 +26,12 @@ in another order than SGLang's) moves some of them by one bf16 step. So:
   mixer output;
 * a graph replay is bit-identical to the eager launch on the same inputs.
 
+The serving builds hand ``og`` and ``a.mixx`` over as FP8 codes (``SERVED``; launches of
+5 .. 16 rows).
+The comparisons with SGLang above run on the builds that hand bf16 over, whose values they
+can read; ``test_code_hand_offs_keep_every_bit`` holds the serving builds to those, and the
+replay tests run the serving builds.
+
 The QSA layer and the draft run with a bf16 and with an FP8 K / V cache (``kv8``: the
 recorded steps on SGLang's cast of the pools, ``fixtures.Fixture``).
 """
@@ -35,6 +41,9 @@ import torch
 from qwen38_gfx1250 import reference as REF
 from qwen38_gfx1250.conftest import load_fixture, needs_gpu
 from qwen38_gfx1250.mailbox_host import RESERVED_ROWS, StageBench
+
+from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+from sgl_amd_mono.qwen38_flash_next.gfx1250.runner import CODES
 
 # ROW_TOL: a region inside the layer; OUT_TOL: the streams after the experts and the final
 # mixer's output, where an expert near the router's cutoff can change. OUT_TOL is SGLang's own
@@ -64,6 +73,10 @@ IDS = ["gdn", "ple_gdn", "gdn2", "qsa", "extend", "decode"]
 # (kind, layer, FP8 K / V cache): only a QSA layer reads or writes one
 KV_CASES = [(*c, False) for c in CASES] + [(*c, True) for c in CASES[3:]]
 KV_IDS = IDS + [i + "_kv8" for i in IDS[3:]]
+
+
+# the build options of the launches that serving runs
+SERVED = CODES
 
 
 def _build(bench):
@@ -288,6 +301,58 @@ def test_stages_match_sglang_on_the_launchs_own_inputs(name, case):
         _check_stages(bench)
 
 
+def _coded(key) -> dict:
+    """The regions a build hands over as FP8 codes -> the elements of a row."""
+    out = {"og": 6144} if LY.og_codes(key) else {}
+    return {**out, "a.mixx": 2560} if LY.mixx_codes(key) else out
+
+
+@needs_gpu
+@pytest.mark.parametrize("option", list(SERVED))
+@pytest.mark.parametrize("case", KV_CASES, ids=KV_IDS)
+@pytest.mark.parametrize("name", ["r2", "r3", "r4"])
+def test_code_hand_offs_keep_every_bit(name, case, option):
+    """A build with the option against the one without (the launch as it was before the option:
+    the same code object), on the same recorded step: the codes and scales are SGLang's
+    quantization of the bf16 values the other build hands over, and everything else the
+    launch writes, ``h1`` first of all, has the same bits. GDN, PLE, QSA and MTP launches;
+    a draft decode has one row a request: nothing changes there."""
+    kind, layer, kv_fp8 = case
+    fx = load_fixture(name, kv_fp8=kv_fp8)
+    launches = {}
+    for step in fx.steps(kind)[:3]:
+        old, new = (StageBench(step, layer, **{option: on}) for on in (False, True))
+        for b in (old, new):
+            if b.key not in launches:
+                launches[b.key] = _build(b)
+            b.run(launches[b.key])
+        n, coded = new.host.S, _coded(new.key)
+        assert bool(coded) == (n > 4), (n, coded)
+        tag = new.host.tag()
+        for region in old.regions:
+            a, b = (x.host.region(0, region) for x in (old, new))
+            if region in coded:
+                k = coded[region]
+                want = a[: n * k // 2, 0].contiguous().view(torch.bfloat16).view(n, k)
+                codes, scale = REF.fp8_codes_ref(want)
+                xq, xs = REF.fp8_quant_rows(want)  # (the reference is SGLang's)
+                assert torch.equal(xq.contiguous().view(torch.int32), codes)
+                assert torch.equal(xs.view(-1), scale)
+                m = n * k // 4
+                assert bool((b[: m + n, 1] == tag).all()), f"{region}: not written"
+                assert torch.equal(b[:m, 0].contiguous().view(n, -1), codes), region
+                assert torch.equal(b[m : m + n, 0], scale.view(torch.int32)), region
+                continue
+            if region == "og_amax" and "og" in coded and new.kind == "gdn":
+                continue  # its producers' own exchange (a maximum a head)
+            assert torch.equal(a, b), f"{region}: other bits"
+        for a, b in ((old.host.h_out, new.host.h_out), (old.x_buf, new.x_buf)):
+            assert torch.equal(a.view(torch.int16), b.view(torch.int16)), "outputs"
+        for p in old.pools:
+            a, b = (y.pools[p].contiguous().view(torch.uint8) for y in (old, new))
+            assert torch.equal(a, b), f"pool {p}"
+
+
 @needs_gpu
 @pytest.mark.parametrize("case", KV_CASES, ids=KV_IDS)
 @pytest.mark.parametrize("name", ["r1", "r2", "r3", "r4"])
@@ -297,11 +362,11 @@ def test_graph_replay_is_the_eager_launch(name, case):
     steps = fx.steps(kind)[:4]
     eager, launch = [], None
     for step in steps:
-        bench = StageBench(step, layer)
+        bench = StageBench(step, layer, **SERVED)
         launch = launch or _build(bench)
         bench.run(launch)
         eager.append((bench.host.h_out.clone(), bench.x_buf.clone(), {k: bench.pools[k].clone() for k in bench.writes}))  # fmt: skip
-    bench = StageBench(steps[0], layer)
+    bench = StageBench(steps[0], layer, **SERVED)
     bench.run(launch)  # nothing may compile inside a capture
     bench.host.next_step()
     graph, _ = bench.capture(launch)
@@ -334,11 +399,11 @@ def test_replays_on_changing_inputs_keep_their_bits(name, case):
     steps = load_fixture(name, kv_fp8=kv_fp8).steps(kind)[:4]
     want, launch = [], None
     for step in steps:
-        bench = StageBench(step, layer)
+        bench = StageBench(step, layer, **SERVED)
         launch = launch or _build(bench)
         bench.run(launch)
         want.append(bench.host.h_out.clone())
-    bench = StageBench(steps[0], layer)
+    bench = StageBench(steps[0], layer, **SERVED)
     bench.run(launch)
     bench.host.next_step()
     graph, _ = bench.capture(launch)

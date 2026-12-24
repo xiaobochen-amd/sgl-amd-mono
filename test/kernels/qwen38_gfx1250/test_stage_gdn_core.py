@@ -68,9 +68,15 @@ def _check(case, c, what, step=None):
     _, pr, _ = _mods()
     out = case.outputs(step)
     ref = pr.run_ref(c)
+    if "og_scale" in out:
+        # handed over as FP8 codes: SGLang's quantization of the reference
+        from qwen38_gfx1250.reference import fp8_codes_ref
+
+        ref["og"], ref["og_scale"] = fp8_codes_ref(ref["og"])
+        ref["og_amax"] = ref["og_amax"].view(-1, 48, 4).amax(-1)
     assert case.host.error_words() == [0, 0, 0], (what, case.host.error_words())
     assert out["tags"], f"{what}: an output pair without the launch's tag"
-    for name in OUTPUTS:
+    for name in OUTPUTS + (("og_scale",) if "og_scale" in out else ()):
         bad, tot, mx = pr.diff(name, out[name], ref[name])
         assert bad == 0, (
             f"{what}: {name} differs in {bad} of {tot} elements (max {mx:.3g})"
@@ -226,11 +232,14 @@ def test_reference_is_sglang_bitwise(dev, R):
         (8, True),
     ],
 )
-def test_core_eager(dev, R, dedup):
+@pytest.mark.parametrize("og_codes", [True, False], ids=["codes", "bf16"])
+def test_core_eager(dev, R, dedup, og_codes):
     """S = 4 and 8, the dense conv-window layout, S = 12 and 16 (SGLang's other norm tree), 20 (240
-    CTAs), 24 and 32 (two units a CTA)."""
+    CTAs), 24 and 32 (two units a CTA); ``og`` as FP8 codes (S = 8, 12, 16) and as bf16."""
     ch, pr, _ = _mods()
-    key = ch.make_key(R, dedup=dedup)
+    key = ch.make_key(R, dedup=dedup, og_codes=og_codes)
+    if og_codes != ch.LY.og_codes(key):
+        pytest.skip("og is bf16 at this width: the other case")
     launch = ch.core_launch(key)
     for seed in range(2 if R <= 2 else 1):
         c = pr.make_case(R, 1000 * R + seed, dev, edge=seed == 1)

@@ -15,6 +15,7 @@ from unittest import mock
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from sgl_amd_mono.common.arch import GFX1250
 
@@ -29,7 +30,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     from sglang.srt.monokernels import spec as registry
 
 import sgl_amd_mono
-from sgl_amd_mono.common.plan import key_tuple
+from sgl_amd_mono.common.plan import BLOCKS, key_tuple
 from sgl_amd_mono.qwen4_exp import spec as family
 from sgl_amd_mono.qwen38_flash_next import HF_CONFIG, INDEXER_CONFIG, LAYER_PATTERN
 from sgl_amd_mono.qwen38_flash_next import draft as mtp
@@ -705,6 +706,17 @@ def test_the_verify_keys_carry_the_gfx1250_pool_contract():
     assert pairs["ring"] == 8 and pairs["ssm_bf16"] is True
 
 
+def test_the_hand_offs_of_5_to_16_rows_are_codes():
+    names = ("og_codes", "mixx_codes")
+    assert runner.CODES == dict.fromkeys(names, True)
+    for name in names:
+        # 5 .. 16 rows only: a launch of 4 rows keeps bf16
+        for r, coded in ((1, False), (2, True), (3, True), (4, True)):
+            key = MonoBuild(plan="gdn", nreq=r, ntok=4, **{name: True})
+            assert getattr(LY, name)(key) is coded
+            assert not getattr(LY, name)(MonoBuild(plan="gdn", nreq=r, ntok=4))
+
+
 def test_the_tables_are_layer_rows_then_globals_then_the_final_mixer():
     # B1's contract (harness.py): row n_layers the G_* globals, row n_layers + 1
     # the final mixer's (zeros in a launch that does not end with it)
@@ -779,8 +791,8 @@ def test_the_draft_keeps_sglangs_index_sharing(monkeypatch, shared):
     assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, FP8_KV], ids=["bf16", "fp8"])
-def test_a_draft_step_is_built_for_the_drafts_own_kv_cache(monkeypatch, dtype):
+def _real_draft(monkeypatch, dtype=torch.bfloat16, reqs=1):
+    """(a gfx1250 draft runner on CPU tensors, a step maker) over a small pool."""
     from sglang.srt.model_executor import forward_context
 
     rtp = SimpleNamespace(req_to_token=torch.zeros(4, 64, dtype=torch.int32))
@@ -789,16 +801,120 @@ def test_a_draft_step_is_built_for_the_drafts_own_kv_cache(monkeypatch, dtype):
     monkeypatch.setattr(forward_context, "get_token_to_kv_pool", lambda: kvp)
     monkeypatch.setattr(packing, "mtp_rows", lambda views, *a: [a[-1]] * 3)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    cos = torch.zeros(8, 64)
     dr = runner.DraftRunner(
-        views={}, embed_w=torch.zeros(4, 4), cos_sin=lambda: torch.zeros(8, 64),
-        layer_id=0, ntok_extend=4, max_reqs=1, eos_token_id=0, device="cpu",
+        views={}, embed_w=torch.zeros(4, 4), cos_sin=lambda: cos,
+        layer_id=0, ntok_extend=4, max_reqs=reqs, eos_token_id=0, device="cpu",
     )  # fmt: skip
-    fb = _step("DRAFT_EXTEND_V2", 1, 4)
-    i64 = dict(dtype=torch.int64)
-    fb.positions, fb.out_cache_loc = torch.arange(4), torch.arange(4)
-    fb.req_pool_indices, fb.seq_lens = torch.ones(1, **i64), torch.ones(1, **i64)
-    _, key = dr.prepare_step(fb, fb.spec_info.hidden_states)
+
+    def step(mode, R, rows):
+        fb = _step(mode, R, rows)
+        i64 = dict(dtype=torch.int64)
+        fb.positions, fb.out_cache_loc = torch.arange(rows), torch.arange(rows)
+        fb.req_pool_indices, fb.seq_lens = torch.ones(R, **i64), torch.ones(R, **i64)
+        return fb
+
+    return dr, step
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, FP8_KV], ids=["bf16", "fp8"])
+def test_a_draft_step_is_built_for_the_drafts_own_kv_cache(monkeypatch, dtype):
+    dr, step = _real_draft(monkeypatch, dtype)
+    _, key = dr.prepare_step(step("DRAFT_EXTEND_V2", 1, 4))
     assert key.first_src == "mtp" and key.kv_fp8 is (dtype == FP8_KV)
+
+
+class _Ops(TorchDispatchMode):
+    """The tensor operations but views: each is a launch of its own on the device."""
+
+    def __init__(self):
+        super().__init__()
+        self.names = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if not func.is_view:
+            self.names.append(func.name())
+        return func(*args, **(kwargs or {}))
+
+
+def _recorded(monkeypatch, r):
+    """The arguments of ``r``'s launches, as they are issued."""
+    got = []
+    monkeypatch.setattr(r, "_launch", lambda key, *args: got.append((key, *args)))
+    return got
+
+
+def test_a_draft_step_reads_new_inputs_in_place_and_captured(monkeypatch):
+    """A chain step's token ids and hidden states are new tensors in every step, and a
+    capture allocates them elsewhere than its warmup: the launch takes the addresses as
+    arguments, runs on the warmup's table, and is the step's only operation."""
+    dr, step = _real_draft(monkeypatch, reqs=3)
+    got = _recorded(monkeypatch, dr)
+    fb = step("DECODE", 3, 3)
+    dr.launch(fb, fb.spec_info.hidden_states)  # the warmup
+    table = got[0][3]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    kept = []
+    for _ in range(3):
+        fb.input_ids = torch.arange(3).view(3, 1)
+        hidden = torch.ones(3, HC_DIM, dtype=torch.bfloat16)
+        kept.append((fb.input_ids, hidden))  # alive: every step has other addresses
+        with _Ops() as ops:
+            dr.launch(fb, hidden)
+        assert ops.names == []
+        key, h_in, h_out, ptab, scratch, epoch, ids = got[-1]
+        assert (h_in, ids) == (hidden.data_ptr(), fb.input_ids.data_ptr())
+        assert ptab == table and h_out == dr.hc_bufs[0].data_ptr()
+        assert key.mtp_args and key.steps == "own_end"
+        assert scratch == dr.scratch[3, 3].data_ptr() and epoch == dr.epoch.data_ptr()
+    assert len(dr._tables) == 1
+
+
+def test_a_draft_step_writes_the_buffer_it_does_not_read(monkeypatch):
+    dr, step = _real_draft(monkeypatch, reqs=2)
+    got = _recorded(monkeypatch, dr)
+    fb = step("DECODE", 2, 2)
+    _, hc = dr.launch(fb, fb.spec_info.hidden_states)
+    for i in (1, 0, 1):  # each step on the output of the one before
+        read = hc.data_ptr()
+        _, hc = dr.launch(fb, hc)
+        assert got[-1][1] == read and hc.data_ptr() == dr.hc_bufs[i].data_ptr() != read
+    _, hc = dr.launch(fb, dr.hc_bufs[0][2:4])  # rows in the middle of a buffer
+    assert hc.data_ptr() == dr.hc_bufs[1].data_ptr()
+
+
+def test_a_draft_step_copies_an_input_it_cannot_read_in_place(monkeypatch):
+    dr, step = _real_draft(monkeypatch, reqs=3)
+    got = _recorded(monkeypatch, dr)
+    fb = step("DECODE", 3, 3)
+    fb.input_ids = torch.arange(6).view(3, 2)[:, 0]  # every other element
+    hidden = torch.ones(6, HC_DIM, dtype=torch.bfloat16)[::2]
+    dr.launch(fb, hidden)
+    assert got[-1][1] == dr.hin_buf.data_ptr() and got[-1][-1] == dr.ids_buf.data_ptr()
+    assert dr.ids_buf[:3].tolist() == [0, 2, 4] and bool((dr.hin_buf[:3] == 1).all())
+
+
+def test_only_the_last_launch_of_a_step_moves_the_step_on(monkeypatch):
+    """Each workgroup's step moves on once a step: in the verify's last launch, in every
+    draft launch (``_issued`` steps through both); no operation of the host does it."""
+    with _Ops() as ops:
+        issued, _keep = _issued(q38.MAX_R)
+    assert not [n for n in ops.names if "add" in n or "copy" in n]
+    for R in range(1, q38.MAX_R + 1):
+        verify = [k.steps for who, k, _ in issued if who == "verify" and k.nreq == R]
+        assert verify == ["own"] * (len(verify) - 1) + ["own_end"]
+        draft = [k.steps for who, k, _ in issued if who == "draft" and k.nreq == R]
+        assert draft == ["own_end"] * 2
+    assert LY.EPOCH_OWN >= 8 and LY.EPOCH_WORDS >= LY.EPOCH_OWN + 2 * BLOCKS
+
+
+def test_a_build_refuses_an_unknown_step_source():
+    kw = dict(plan="qsa", nreq=1, ntok=1)
+    assert MonoBuild(**kw).steps == "host" and not MonoBuild(**kw).mtp_args
+    with pytest.raises(ValueError, match="steps"):
+        MonoBuild(**kw, steps="gpu")
+    with pytest.raises(ValueError, match="MTP launch"):
+        MonoBuild(**kw, mtp_args=True)
 
 
 def test_building_the_draft_leaves_the_sharing_flag_alone():
@@ -830,7 +946,7 @@ def _issued(max_reqs):
         R = fb.batch_size
         return table, draft._build_key(
             plan="qsa", nreq=R, ntok=fb.input_ids.numel() // R, final_mix=True,
-            first_src="mtp", mtp_index_stride=1,
+            first_src="mtp", mtp_index_stride=1, steps="own_end",
         )  # fmt: skip
 
     n = len(verify.plans)
@@ -854,6 +970,7 @@ def _regions(key, scratch):
     """Name -> (first, end) byte address of the launch's mailbox regions."""
     at = LY.scratch_layout(len(key.layers) + 2, key.rows, key.nreq)[0]
     size = {n: 8 * p for n, p in LY.region_pairs(key.rows, key.nreq)}
+    size[LY.CLAIMS] = LY.DIES * LY.CLAIM_STRIDE
     return {k: (scratch + o, scratch + o + size[k.split(".", 1)[1]]) for k, o in at.items()}  # fmt: skip
 
 
@@ -882,6 +999,7 @@ def test_no_untagged_word_lies_where_another_launch_waits_for_a_tag(max_reqs):
     issued, _keep = _issued(max_reqs)
     assert len(issued) == max_reqs * (13 + 2)
     words, tags = {}, {}
+    counters = set()  # (of the down tasks: untagged words, too)
     for who, key, scratch in issued:
         width = (who, key.nreq, key.ntok)
         at = _regions(key, scratch)
@@ -892,6 +1010,8 @@ def test_no_untagged_word_lies_where_another_launch_waits_for_a_tag(max_reqs):
                 for t in range(key.rows)
             )
         tags.setdefault(width, set()).update((n, *at[n]) for n in _polled(key))
+        counters.update(at[n] for n in at if n.endswith(LY.CLAIMS))
+    assert counters
     bad = [
         (a, "on", name, "of", b)
         for a in words
@@ -901,3 +1021,6 @@ def test_no_untagged_word_lies_where_another_launch_waits_for_a_tag(max_reqs):
         if any(p < hi and lo < q for p, q in words[a])
     ]
     assert not bad, bad
+    # a counter is in no launch's polled regions, its own width's included
+    for name, lo, hi in (r for v in tags.values() for r in v):
+        assert not any(p < hi and lo < q for p, q in counters), name

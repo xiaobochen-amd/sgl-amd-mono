@@ -65,7 +65,9 @@ of SGLang's verify scratch (request r owns row r; strides in the build key).
 
 Outputs: ``og`` bf16 pairs [S][6144]; ``og_amax[t * 192 + hv * 4 + s]``, s < 4: max |og| over the
 head's rows ``32 s .. 32 s + 31`` (fp32; the out projection's FP8 activation scale is the row's
-maximum); the snapshots ``intermediate_ssm[r][j]`` and the conv windows.
+maximum); the snapshots ``intermediate_ssm[r][j]`` and the conv windows. With ``layout.og_codes``
+``og`` holds the FP8 codes and scales of the rows instead (``_out_codes``) and ``og_amax[t * 48 + hv]``
+the heads' maxima they were made from.
 """
 
 import flydsl.compiler as flyc
@@ -86,12 +88,16 @@ from ..base import (
     CM_DEV,
     Opaque,
     bf2_f32,
+    bf16_mag,
     bf16_round,
     clock,
+    fp8_quant4,
+    fp8_scale,
     fresh,
     hw_rsq,
     rsrc,
     uniform,
+    wave_umax,
     xred,
 )
 from ..config import (
@@ -724,13 +730,19 @@ def _out_wave(c, u, tokens, last):
         rstd = hw_rsq(fmath.fma(tot, _f(1.0 / GDN_DV), _f(EPS)))
         y = [((x[e] * rstd) * nw[e]) * sig[n][e] for e in range(4)]
         words = [_bf_word(y[0], y[1]), _bf_word(y[2], y[3])]
-        ay = [fmath.absf(v) for wd in words for v in bf2_f32(wd)]
-        m = fx.max(fx.max(ay[0], ay[1]), fx.max(ay[2], ay[3]))
-        for k in (4, 2, 1):
-            m = _xor_max(m, k)
+        m = None
+        if not LY.og_codes(c.key):  # (``_out_codes`` takes the head's max)
+            ay = [fmath.absf(v) for wd in words for v in bf2_f32(wd)]
+            m = fx.max(fx.max(ay[0], ay[1]), fx.max(ay[2], ay[3]))
+            for k in (4, 2, 1):
+                m = _xor_max(m, k)
         pair = t * OG_PAIRS + (hv * GDN_DV + 4 * lane) // 2
         stores.append((pair, part + quarter, words, m))
     _stamp(c, TL_OCOMP, mark)
+    if LY.og_codes(c.key):
+        _out_codes(c, u, og, amax, [(u.row(j), s[2]) for j, s in zip(toks, stores)])
+        _stamp(c, TL_OUT, mark)
+        return
     # the stores last, every operand in its own register: none waits for an earlier one
     for pair, part, words, m in stores:
         # 2 pairs a lane, a quarter of the wave an instruction (8 lanes x 16 B)
@@ -745,6 +757,50 @@ def _out_wave(c, u, tokens, last):
     for pair, part, words, m in stores:
         _mstore(amax, S * CORE_TASKS * 8, part * 2, [m.bitcast(fx.Int32), c.tag], lead)
     _stamp(c, TL_OUT, mark)
+
+
+def _out_codes(c, u, og, amax, rows):
+    """``og`` as FP8 codes (``layout.og_codes``): ``rows`` = [(row t, the lane's two bf16 pair
+    words: elements hv * 128 + 4 lane ..)] of this wave's tokens. The scale of a row takes
+    its 48 heads' maxima, which 48 CTAs hold: every wave publishes the maxima of ALL its
+    rows first and only then waits for the other heads' (no wave waits before it has
+    published, so the wait cannot deadlock). The code is that of ``per_token_group_quant_fp8``
+    on the bf16 values; no clamp, as every |v| is at most the row's max."""
+    lane, hv, S = c.lane, u.hv, c.S
+    for t, words in rows:
+        m = wave_umax(fx.max(bf16_mag(words[0]), bf16_mag(words[1]))) << 16
+        _mstore(amax, S * GDN_HV * 8, (t * GDN_HV + hv) * 2, [m, c.tag], lane == 0)
+    # partial q = lane + 32 i: head q % 48 of the wave's row q // 48
+    np = len(rows) * GDN_HV
+    specs, of = [], []
+    for i in range(-(-np // LY.LANES)):
+        q = lane + i * LY.LANES
+        ok = q < np
+        n = fx.min(q // GDN_HV, len(rows) - 1)
+        t = rows[0][0] + n if len(rows) > 1 else rows[0][0]  # (consecutive tokens)
+        specs.append((amax, t * GDN_HV + q % GDN_HV, 1, ok))
+        of.append(n)
+    got = c.poll(specs)
+    out = []
+    for n, (t, words) in enumerate(rows):
+        m = fx.Int32(0)
+        for k, w in zip(of, got):
+            m = fx.max(m, (k == n).select(w[0], fx.Int32(0)))
+        scale, inv = fp8_scale(wave_umax(m).bitcast(fx.Float32))
+        code = fp8_quant4([v for w in words for v in bf2_f32(w)], inv, clamp=False)
+        out.append((t, code, scale))
+    for t, code, scale in out:
+        for half in range(2):  # 16 lanes x 8 B an instruction
+            _mstore(
+                og,
+                S * OG_PAIRS * 8,
+                LY.og_code(t, hv * (GDN_DV // 4) + lane) * 2,
+                [code, c.tag],
+                (lane >> 4) == half,
+            )
+        at = LY.og_scale(S, t) * 2
+        word = scale.bitcast(fx.Int32)
+        _mstore(og, S * OG_PAIRS * 8, at, [word, c.tag], (hv == 0) & (lane == 0))
 
 
 def norm_wide(S: int) -> bool:

@@ -19,9 +19,10 @@ strides are compile-time constants of the kernel (``config.MonoBuild``), so a
 batch size's launches compile at that forward too, not at build: the pools do
 not exist yet then.
 
-Word 0 of the epoch buffer is the step: the host moves it on after a step's last
-launch, and every mailbox tag is ``layout.launch_tag(step, launch)`` = ``step *
-LAUNCH_SLOTS + launch + 1``; words 1-5 are the guard block (``common/guard.py``).
+Every mailbox tag is ``layout.launch_tag(step, launch)`` = ``step * LAUNCH_SLOTS +
+launch + 1``. Each workgroup reads the step from a word of its own in the epoch buffer
+and moves it on at the end of a step's last launch (``MonoBuild.steps``), so a step has
+no launch besides the model's; words 1-5 are the guard block (``common/guard.py``).
 
 What this SGLang must hold for the launches (refused otherwise, at the first step
 of a batch size): an 8-slot QSA index-key ring (SGLang sizes it
@@ -104,11 +105,14 @@ SGLANG_READS = {
 # would otherwise grow the cache)
 EAGER_TABLES = 64
 # the index-key ring slots a request this kernel is built for (SGLang's size for a
-# 4-row verify), and the epoch buffer's int32 words (the guard block and spare)
+# 4-row verify)
 RING = 8
 # the K / V caches the kernels are built for (--kv-cache-dtype); the index keys stay bf16
 KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
-EPOCH_WORDS = 64
+
+
+# the hand-offs of the attention block's input and output as FP8 codes (``MonoBuild``)
+CODES = {"og_codes": True, "mixx_codes": True}
 
 
 def no_capture(what: str) -> None:
@@ -156,7 +160,7 @@ class _Base:
                 "MXFP4 checkpoint only"
             )
         self.block_fp8 = False
-        self.epoch = torch.zeros(EPOCH_WORDS, dtype=torch.int32, device=device)
+        self.epoch = torch.zeros(LY.EPOCH_WORDS, dtype=torch.int32, device=device)
         self._kernels: dict = {}  # MonoBuild -> launcher
         self._tables: dict = {}  # step tensors -> (tables, keys)
         self._captured: set = set()  # table keys a graph replays: never dropped
@@ -232,6 +236,7 @@ class _Base:
             eos_token_id=self.eos_token_id,
             fault_site=self.fault_site,
             fault_after=self.fault_after,
+            **CODES,
             **kw,
         )
 
@@ -370,6 +375,7 @@ class VerifyRunner(_Base):
                 prelude=i == 0,
                 first_src="embed" if i == 0 else "global",
                 seq_p0=True,
+                steps="own_end" if i == last else "own",
                 **meta,
             )
             for i, (plan, _) in enumerate(self.plans)
@@ -625,7 +631,6 @@ class VerifyRunner(_Base):
                 i,
             )
             h = out
-        self.epoch[:1].add_(1)
         return self.x_buf[:S], h[:S]
 
 
@@ -662,18 +667,17 @@ class DraftRunner(_Base):
         # draft step i + 1 reads step i's output: a step writes the buffer its
         # input does not overlap, chosen by address so a capture repeats warmup
         self.hc_bufs = [torch.empty(S, HC_DIM, **bf16) for _ in range(2)]
-        # a chain step's input_ids is a new tensor each step (topk_index.flatten()):
-        # the launch reads a copy at a fixed address, so the tables a warmup built
-        # are the ones its graph capture finds
+        # A chain step's input_ids, and with rejection sampling its hidden states, are
+        # new tensors in every step: the launch takes their addresses as arguments, so the
+        # tables a warmup built are the ones its graph capture finds. These hold a copy of
+        # one the kernel cannot read in place (another dtype, not contiguous).
         self.ids_buf = torch.zeros(S, dtype=torch.int64, device=device)
-        # the same for hidden states that are not a previous step's output: with
-        # rejection sampling select_top_k_tokens makes a new tensor each step
         self.hin_buf = torch.zeros(S, HC_DIM, **bf16)
         self.ssq_buf = torch.zeros(S, 4, LY.NPART, dtype=torch.float32, device=device)
         # a QSA-only launch reads no mamba slot
         self.mamba_map = torch.zeros(4096, dtype=torch.int32, device=device)
 
-    def prepare_step(self, fb, hidden_states: torch.Tensor, mtp_state=None):
+    def prepare_step(self, fb, mtp_state=None):
         from sglang.srt.model_executor.forward_context import (
             get_req_to_token_pool,
             get_token_to_kv_pool,
@@ -707,7 +711,6 @@ class DraftRunner(_Base):
             fb.out_cache_loc.data_ptr(),
             fb.req_pool_indices.data_ptr(),
             fb.seq_lens.data_ptr(),
-            hidden_states.data_ptr(),
             cos.data_ptr(),
             *state_ptrs,
             accept_ptr,
@@ -731,9 +734,7 @@ class DraftRunner(_Base):
             kvp.qsa_rope_position_buffer,
             self.mamba_map,
         )
-        g[LY.G_INPUT_IDS] = self.ids_buf.data_ptr()
         g[LY.G_EMBED_W] = self.embed_w.data_ptr()
-        g[LY.G_MTP_HIN] = hidden_states.data_ptr()
         g[LY.G_FIN_OUT] = self.x_buf.data_ptr()
         g[LY.G_HOUT_SSQ] = self.ssq_buf.data_ptr()
         g[LY.G_MTP_INDICES], g[LY.G_MTP_CAPTURED_LEN] = state_ptrs
@@ -765,6 +766,8 @@ class DraftRunner(_Base):
             ring=ring_width(kvp),
             mtp_index_stride=mtp_index_stride,
             kv_fp8=kv_is_fp8(kvp, self.layer_id),
+            steps="own_end",
+            mtp_args=True,
         )
         return self._keep(key, (self._upload(rows), build))
 
@@ -772,23 +775,28 @@ class DraftRunner(_Base):
         """A draft step -> (the draft mixer's output x [S, HIDDEN], the
         hyper-connection hidden states [S, HC_DIM])."""
         S = int(fb.input_ids.numel())
-        if not any(_overlaps(b, hidden_states) for b in self.hc_bufs):
-            self.hin_buf[:S].copy_(hidden_states)
-            hidden_states = self.hin_buf[:S]
-        table, build = self.prepare_step(fb, hidden_states, mtp_state)
+        if not _in_place(hidden_states, torch.bfloat16):
+            hidden_states = self.hin_buf[:S].copy_(hidden_states)
+        table, build = self.prepare_step(fb, mtp_state)
         hc = self.hc_bufs[1 if _overlaps(self.hc_bufs[0], hidden_states) else 0]
-        self.ids_buf[:S].copy_(fb.input_ids.view(-1))
+        ids = fb.input_ids.view(-1)
+        if not _in_place(ids, torch.int64):
+            ids = self.ids_buf[:S].copy_(ids)
         self._launch(
             build,
-            0,
+            hidden_states.data_ptr(),
             hc.data_ptr(),
             table.data_ptr(),
             self.scratch[build.rows, build.nreq].data_ptr(),
             self.epoch.data_ptr(),
-            0,
+            ids.data_ptr(),  # (``mtp_args``)
         )
-        self.epoch[:1].add_(1)
         return self.x_buf[:S], hc[:S]
+
+
+def _in_place(t: torch.Tensor, dtype: torch.dtype) -> bool:
+    """Whether the kernel can read ``t`` where it is."""
+    return t.dtype == dtype and t.is_contiguous()
 
 
 def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:

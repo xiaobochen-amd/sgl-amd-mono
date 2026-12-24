@@ -53,6 +53,18 @@ a channel polls only partials produced on its own die.
 * combine task (16-channel tile ``rg``) on the die's CTAs c < 80 after their down tasks: wave = row, lane =
   (branch, channel pair); it polls the row's 11 partial words, the residual word and the branch's gate.
 
+**Shares by rank** (``LY.down_ranked``: launches of 5 to 16 rows). A CTA
+is done with its share a fixed time after it comes out of gate/up, and the CTAs come out of it up to a few us
+apart (one more pair of tasks, a slower XCD): with equal shares the last one out ends the layer. So a CTA counts
+itself in when the last loads of its gate/up tasks are out (``claim``: one atomic add on its die's counter
+``LY.CLAIMS``), and its rank ``r`` in that order, not its index, picks its tasks: die tasks ``[b(r), b(r + 1))``
+of ``rank_bound``, ``LY.RANK_RAMP`` tasks more than the mean for the first CTA, as many fewer for the last. The
+ranks of a die are a permutation of its CTAs whatever the order, so every task has one owner, and a task's
+records do not depend on who computes them. The last ranks get the last slots: the last routed ones, whose
+``mid`` records are the last to arrive, then the shared expert's (gate/up's first slot, so those are there). The
+shared expert's rows go ``LY.SHARED_ROWS`` to a slot instead of one: its weights are read S / 4 times; what such
+a task costs beside a routed one is not measured. The combine stays where it is.
+
 Interfaces: ``mid`` and the LDS route tables are ``stages/moe_route.py``'s; ``h1``, ``m.injp``, ``dpart``, ``h2``,
 ``h2ssq`` are ``layout.scratch_layout`` regions. ``dpart`` (shared slots; whole tiles: a test's ``tap``)
 holds the per-(row, rank) bf16 down outputs super-row-major: pair ``dp_pair(S, rg, t, rk) + j`` =
@@ -68,9 +80,12 @@ its scalar loads then complete ahead of the stage; shared slots only), ``stage_d
 plan=plan)``.
 """
 
+import functools
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr
 from flydsl.expr import math as fmath
@@ -100,6 +115,7 @@ from .moe_route import (
     MID_SCALE,
     RouteLayout,
     max_slots,
+    moe_lds,
     moe_state,
 )
 
@@ -153,21 +169,59 @@ TL0 = 8  # this stage's timeline marks: TL0 .. TL0 + 5
 VSHARED = True
 
 
+def shared_rows(S):
+    """Rows of the step in one of the shared expert's task slots."""
+    return LY.SHARED_ROWS if LY.down_ranked(S) else 1
+
+
 def task_slots(ns, S):
     """Slots the down tasks run over for a step of ``ns`` route slots (ints or traced values): the routed
-    experts' slots 0 .. ns - 2, then the shared expert's (one a row when ``VSHARED``)."""
-    return ns - 1 + S if VSHARED else ns
+    experts' slots 0 .. ns - 2, then the shared expert's (``shared_rows`` rows each when ``VSHARED``)."""
+    return ns - 1 + -(-S // shared_rows(S)) if VSHARED else ns
+
+
+def rank_bound(n, r, least=min):
+    """First of the die's ``n`` tasks that belongs to rank ``r`` (0 .. ``DIE_CTAS``) or a later one: a rank's
+    share falls linearly from ``n / 128 + LY.RANK_RAMP`` to ``n / 128 - LY.RANK_RAMP``. 0 at 0, ``n`` at
+    ``DIE_CTAS``, and never decreasing: the ramp is at most the mean share. Ints, or traced values with
+    ``least=fx.min``."""
+    ramp = least(n >> RANK_SHIFT, LY.RANK_RAMP)
+    return (n * r + ramp * r * (DIE_CTAS - r)) >> RANK_SHIFT
+
+
+RANK_SHIFT = DIE_CTAS.bit_length() - 1
+assert 1 << RANK_SHIFT == DIE_CTAS
+WAVE_SHIFT = WAVES.bit_length() - 1
+assert 1 << WAVE_SHIFT == WAVES
+
+
+@functools.cache
+def _most_ranked(slots, _ramp):
+    """The largest share by rank of 1 .. ``slots`` task slots."""
+    sizes = range(SRD, slots * SRD + 1, SRD)
+    return max(
+        rank_bound(n, r + 1) - rank_bound(n, r) for n in sizes for r in range(DIE_CTAS)
+    )
+
+
+def most_tasks(S):
+    """Down tasks a CTA has at most."""
+    slots = task_slots(max_slots(S), S)
+    if LY.down_ranked(S):
+        return _most_ranked(slots, LY.RANK_RAMP)
+    return -(-slots * SRD // DIE_CTAS)
 
 
 def down_rounds(S):
     """Down tasks a wave holds at most (its register rounds)."""
+    if LY.down_ranked(S):
+        return -(-most_tasks(S) // WAVES)
     return -(-task_slots(max_slots(S), S) * SRD // DIE_WAVES)
 
 
 def down_nsl(S):
     """Task slots a CTA's contiguous task range spans at most."""
-    per_cta = -(-task_slots(max_slots(S), S) * SRD // DIE_CTAS)
-    return -(-(per_cta - 1) // SRD) + 1
+    return -(-(most_tasks(S) - 1) // SRD) + 1
 
 
 ROW_WORDS = (
@@ -226,20 +280,29 @@ def wave_tasks(gw, ns):
     return -(-gw * n // DIE_WAVES), -(-(gw + 1) * n // DIE_WAVES)
 
 
-def host_plan(ns, S):
+def rank_tasks(r, wave, n):
+    """Die tasks [lo, hi) of wave ``wave`` of the CTA of rank ``r``, of the die's ``n`` tasks."""
+    lo = rank_bound(n, r)
+    m = rank_bound(n, r + 1) - lo
+    return lo + -(-wave * m // WAVES), lo + -(-(wave + 1) * m // WAVES)
+
+
+def host_plan(ns, S, ranks=None):
     """{(task slot, super-row): (bid, wave, round)} for a step of ``ns`` route slots, as the device computes
-    it."""
+    it. Shares by rank: ``ranks[die][index on the die]`` (default: the CTAs in order)."""
     ns = task_slots(ns, S)
     out = {}
     for bid in range(BLOCKS):
         d, c = die_of(bid)
-        lo_c, hi_c = (
-            wave_tasks(c * WAVES, ns)[0],
-            wave_tasks(c * WAVES + WAVES - 1, ns)[1],
-        )
+        if LY.down_ranked(S):
+            r = c if ranks is None else ranks[d][c]
+            tasks = [rank_tasks(r, w, ns * SRD) for w in range(WAVES)]
+        else:
+            tasks = [wave_tasks(c * WAVES + w, ns) for w in range(WAVES)]
+        lo_c, hi_c = tasks[0][0], tasks[-1][1]
         assert hi_c == lo_c or (hi_c - 1) // SRD - lo_c // SRD < down_nsl(S)
         for wave in range(WAVES):
-            lo, hi = wave_tasks(c * WAVES + wave, ns)
+            lo, hi = tasks[wave]
             assert hi - lo <= down_rounds(S)
             for r, k in enumerate(range(lo, hi)):
                 key = (k // SRD, SRD * d + k % SRD)
@@ -348,11 +411,13 @@ def _rank(c, slot, t):
 
 def _task_rank(c, P, s, t):
     """The rank of row ``t`` in task slot ``s`` (255: not routed): the route table's for an expert's slot;
-    the shared expert's one-row slot ``ns - 1 + v`` has row v only."""
+    the shared expert's slot ``ns - 1 + v`` has row v only (rows 4 v .. 4 v + 3: ``shared_rows``)."""
     rk = _rank(c, fx.min(s, P["ns"] - 1), t)
     if VSHARED:
         v = s - (P["ns"] - 1)
-        rk = ((v >= 0) & (t != v)).select(fx.Int32(255), rk)
+        g = shared_rows(c.S)
+        row = t if g == 1 else _udiv(t, g)
+        rk = ((v >= 0) & (row != v)).select(fx.Int32(255), rk)
     return rk
 
 
@@ -372,6 +437,65 @@ def down_ptrs(c, layer):
     return ptrs[2:] if ptrs else (c.ptr(layer, P_DN), c.ptr(layer, P_DN_S))
 
 
+# ---- the ranks (``LY.down_ranked``)
+def claim_at(c):
+    """LDS words [32] of the CTA's count, a copy a lane: gate/up's progress counter, which only ``whole_tiles``
+    steps use. Between the gate/up stage's rows and the staging area of this one."""
+    at = moe_lds(c).PROG
+    assert not whole_tiles(c.S)
+    assert at + WAVE <= (c.M.PERS - down_lds_words(c.S)) // 16 * 16
+    return at
+
+
+@flyc.jit
+def claim(c, layer, go):
+    """Where the wave-uniform ``go`` holds (one wave of a CTA, once a layer): count the CTA in on its die's
+    counter. The count it found comes back behind the wave's loads in flight; nothing waits for it here. (The
+    address goes through a lane register LLVM knows nothing of: it makes an atomic on a uniform address wait for
+    its result on the spot. For the same reason the count becomes a rank where it is read, not here.)"""
+    old = fx.Int32(0)
+    if go & (c.lane == 0):
+        at = c.mb(layer, LY.CLAIMS) + fx.Int64(
+            fx.Uint32(fresh(c.die * LY.CLAIM_STRIDE))
+        )
+        op = llvm.AtomicRMWOp(
+            llvm.AtomicBinOp.add,
+            llvm.IntToPtrOp(_gptr_type(), as_ir_value(at)).result,
+            as_ir_value(fx.Int32(1)),
+            llvm.AtomicOrdering.monotonic,
+            syncscope="agent",
+        )
+        old = fx.Int32(op.result)
+    return old
+
+
+@flyc.jit
+def keep_claim(c, layer, go, old):
+    """``claim``'s count (lane 0 has it) for the CTA's waves: they read it behind the next barrier."""
+    if go:
+        fx.ptr_store(uniform(old), c.xi + (claim_at(c) + c.lane))
+
+
+def _gptr_type():
+    return ir.Type.parse("!llvm.ptr<1>")
+
+
+def _rank_plan(c, layer, ntask):
+    """(k_lo, k_hi, c_lo, c_hi) of ``down_plan`` from the CTA's rank. The stage alone (a test launch): no gate/up
+    stage has claimed one, so wave 0 does it here."""
+    if ("claimed", layer) not in moe_state(c):
+        go = c.wave == 0
+        keep_claim(c, layer, go, claim(c, layer, go))
+        c.barrier()
+    r = uniform(fx.ptr_load(c.xi + (claim_at(c) + c.lane))) & (DIE_CTAS - 1)
+    c_lo = rank_bound(ntask, r, fx.min)
+    c_hi = rank_bound(ntask, r + 1, fx.min)
+    m, up = c_hi - c_lo, WAVES - 1
+    k_lo = c_lo + ((c.wave * m + up) >> WAVE_SHIFT)
+    k_hi = c_lo + (((c.wave + 1) * m + up) >> WAVE_SHIFT)
+    return k_lo, k_hi, c_lo, c_hi
+
+
 def down_plan(c, layer, out_global=False):
     """The stage's wave-uniform plan (scalar registers): the step's slots, this wave's die tasks
     [k_lo, k_hi), the CTA's die tasks [c_lo, c_hi) and first slot, the pointers the stage reads through
@@ -383,16 +507,22 @@ def down_plan(c, layer, out_global=False):
     ns = uniform(fx.ptr_load(c.xi + (c.M.PERS + rl.NSV)))
     ntask = task_slots(ns, c.S) * SRD
     cl = c.dslot & (DIE_CTAS - 1)
-    gw = cl * WAVES + c.wave
-    c_lo = (cl * ntask + (DIE_CTAS - 1)) >> (DIE_SHIFT - 4)
+    if LY.down_ranked(c.S):
+        k_lo, k_hi, c_lo, c_hi = _rank_plan(c, layer, ntask)
+    else:
+        gw = cl * WAVES + c.wave
+        c_lo = (cl * ntask + (DIE_CTAS - 1)) >> (DIE_SHIFT - 4)
+        k_lo = (gw * ntask + (DIE_WAVES - 1)) >> DIE_SHIFT
+        k_hi = ((gw + 1) * ntask + (DIE_WAVES - 1)) >> DIE_SHIFT
+        c_hi = ((cl + 1) * ntask + (DIE_CTAS - 1)) >> (DIE_SHIFT - 4)
     dn, dns = down_ptrs(c, layer)
     P = {
         "ns": ns,
         "cl": cl,
-        "k_lo": (gw * ntask + (DIE_WAVES - 1)) >> DIE_SHIFT,
-        "k_hi": ((gw + 1) * ntask + (DIE_WAVES - 1)) >> DIE_SHIFT,
+        "k_lo": k_lo,
+        "k_hi": k_hi,
         "c_lo": c_lo,
-        "c_hi": ((cl + 1) * ntask + (DIE_CTAS - 1)) >> (DIE_SHIFT - 4),
+        "c_hi": c_hi,
         "s_lo": _udiv(c_lo, SRD),
         "dn": dn,
         "dns": dns,

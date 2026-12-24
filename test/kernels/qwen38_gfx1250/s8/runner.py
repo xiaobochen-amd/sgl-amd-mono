@@ -31,11 +31,11 @@ class Bound:
     """A fixture on the stage harness: the pointer table, the device images of the
     mailbox inputs (rewritten in place between launches) and the publish / read steps."""
 
-    def __init__(self, cs, stamps=False, deadline_s=20.0):
+    def __init__(self, cs, stamps=False, deadline_s=20.0, og_codes=False):
         self.cs, dev = cs, cs.dev
         self.reuse = cs.mode == "list"
         kw = dict(mtp_index_stride=B.MTP_STRIDE, first_src="mtp") if self.reuse else {}
-        kw["kv_fp8"] = cs.kv_fp8
+        kw["kv_fp8"], kw["og_codes"] = cs.kv_fp8, og_codes
         self.host = host = StageHost(
             B.key(cs.R, cs.L, **kw), deadline_s=deadline_s, stamps=stamps
         )
@@ -100,6 +100,18 @@ class Bound:
         self.collect()
         self.host.next_step()
         return tag
+
+    def codes(self, tag):
+        """What a launch with ``layout.og_codes`` left in ``og``: (code words int32 [S, 1536],
+        scales [S]) on the CPU; exactly those pairs must carry ``tag``."""
+        S, n = self.cs.S, self.cs.S * LY.OG_CODES
+        assert LY.og_codes(self.host.key), self.host.key
+        assert self.host.error_words() == [0, 0, 0], self.host.error_words()
+        fresh = self.og_tags == tag
+        assert bool(fresh[: n + S].all()), "og: codes or scales not written"
+        assert not bool(fresh[n + S :].any()), "og: a pair past the scales"
+        w = self.og.view(torch.int32)[: n + S].cpu()
+        return w[:n].view(S, -1), w[n:].contiguous().view(torch.float32)
 
     def outputs(self, tag):
         """(og [S, 24, 256] bf16, amax [S, 32]) on the CPU; every pair must carry ``tag``."""

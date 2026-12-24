@@ -28,11 +28,16 @@ pytestmark = pytest.mark.skipif(not GFX1250, reason="gfx1250 kernels")
 if GFX1250:
     from s5 import checks, fixture, reference, shim, timing  # noqa: E402
 
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY  # noqa: E402
     from sgl_amd_mono.qwen38_flash_next.gfx1250.stages import (  # noqa: E402
         moe_down as md,
     )
+    from sgl_amd_mono.qwen38_flash_next.gfx1250.stages.moe_route import (  # noqa: E402
+        MoeLds,
+    )
 
 ROWS = (4, 8, 12, 16)
+RANKED_ROWS = (8, 12, 16)  # shares by rank (``LY.down_ranked``): R = 2 to 4
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs an MI455")
 
 
@@ -83,6 +88,71 @@ def test_every_down_task_has_one_wave_on_its_die(S):
         for rg in range(md.NRG):
             die = rg // md.CMB_CTAS
             assert (rg // 2) // md.SRD == die
+
+
+# ---- shares by rank
+def test_five_to_sixteen_rows_go_by_rank():
+    assert [S for S in range(1, 33) if LY.down_ranked(S)] == list(range(5, 17))
+
+
+@pytest.mark.parametrize("S", (5, 8, 12, 16))
+def test_rank_shares_are_a_partition(S):
+    """For every number of slots: the shares are contiguous, start at 0, end at the last task, fall with the rank, and
+    fit the rounds and staged slots the stage is built for; no more of either than with even shares."""
+    tasks = (md.max_slots(S) - 1 + S) * md.SRD  # with even shares: a shared slot a row
+    most = -(-tasks // md.DIE_CTAS)
+    even = -(-tasks // md.DIE_WAVES), -(-(most - 1) // md.SRD) + 1
+    for ns in range(1, md.max_slots(S) + 1):
+        n = md.task_slots(ns, S) * md.SRD
+        b = [md.rank_bound(n, r) for r in range(129)]
+        size = [q - p for p, q in zip(b, b[1:])]
+        assert b[0] == 0 and b[-1] == n and min(size) >= 0
+        assert all(p >= q - 1 for p, q in zip(size, size[1:]))  # (whole tasks)
+        assert max(size) <= -(-n // 128) + LY.RANK_RAMP
+        assert max(size) <= md.down_rounds(S) * md.WAVES
+        got = [
+            t
+            for r in range(128)
+            for w in range(16)
+            for t in range(*md.rank_tasks(r, w, n))
+        ]
+        assert got == list(range(n))
+    assert md.down_rounds(S) <= even[0] and md.down_nsl(S) <= even[1]
+
+
+@pytest.mark.parametrize("S", RANKED_ROWS)
+@pytest.mark.parametrize("start", (0, 77))
+def test_every_down_task_has_one_wave_whatever_the_order(S, start):
+    """The CTAs count themselves in in any order, from any count the counter was left at."""
+    g = torch.Generator().manual_seed(S + start)
+    for ns in (2, 11, 40, md.max_slots(S)):
+        ranks = []
+        for _ in range(2):
+            r = [0] * 128
+            for count, c in enumerate(torch.randperm(128, generator=g).tolist(), start):
+                r[c] = count & 127
+            ranks.append(r)
+        plan = md.host_plan(ns, S, ranks)
+        assert len(plan) == md.task_slots(ns, S) * md.SR
+        assert all(
+            md.die_of(bid)[0] == sr // md.SRD for (_, sr), (bid, *_) in plan.items()
+        )
+
+
+@pytest.mark.parametrize("S", range(5, 17))
+def test_shared_slots_have_every_row_once(S):
+    g, n = md.shared_rows(S), md.task_slots(1, S)
+    rows = [[t for t in range(S) if t // g == v] for v in range(n)]  # ``_task_rank``
+    assert all(rows) and sorted(sum(rows, [])) == list(range(S))
+
+
+@pytest.mark.parametrize("S", (5, 8, 12, 16))
+def test_the_ranks_lds_words_are_free(S):
+    """Behind the last word gate/up reads (its rows, scratch and the union's bitmap), in front of the down stage's
+    staging area."""
+    M, L = LY.lds_map(S), MoeLds(S)
+    assert L.BITS + LY.N_EXPERTS // 32 <= L.PROG
+    assert L.PROG + 32 <= (M.PERS - md.down_lds_words(S)) // 16 * 16
 
 
 @pytest.mark.parametrize("S", (4, 8, 12, 16, 32))
@@ -274,3 +344,24 @@ def test_graph_replay_repeats_the_eager_launch(cases, S):
         "a CUDA graph replay's outputs differ from the eager launch's"
     )
     print(f"\nS={S} timeline (us, [min, median, max] over replays): {res}")
+
+
+@gpu
+@pytest.mark.parametrize("S", RANKED_ROWS)
+def test_ranks_start_anywhere(cases, S):
+    """Every CTA counts itself in once a launch, and the outputs do not depend on where the counters start (a launch that
+    was stopped leaves them anywhere; near 2^31 they wrap)."""
+    ref, hz = cases[S]
+    at = hz.h.regions[f"L0.{LY.CLAIMS}"] // 4
+    words = [at + d * LY.CLAIM_STRIDE // 4 for d in range(LY.DIES)]
+    want = None
+    for start in (0, 1, 77, 127, 2**31 - 50):
+        for w in words:
+            hz.h.scratch[w] = start
+        out = _run(hz, ref, _injp(ref))
+        for w in words:
+            assert (int(hz.h.scratch[w]) - start) % 2**32 == 128
+        assert out["down_tags_ok"]
+        got = [checks.bits(out[k]) for k in ("down", "h2")]
+        want = want or [checks.bits(ref["down"]), got[1]]
+        assert all(torch.equal(a, b) for a, b in zip(got, want)), start

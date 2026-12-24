@@ -128,10 +128,10 @@ class MixHost(StageHost):
         return ssq
 
     # ---- outputs
-    def read_mix(self, site: str, dies: int = 1):
+    def read_mix(self, site: str, dies: int = 1, codes: bool = False):
         """The site's mailbox outputs after a launch (``read_site``)."""
         row, hc = (K.FINAL_ROW, "a") if site == "final" else (K.LAYER, site)
-        return read_site(self, row, hc, site != "final", dies=dies)
+        return read_site(self, row, hc, site != "final", dies=dies, codes=codes)
 
     def written_counts(self, site: str):
         """Pairs carrying the launch's tag in the site's three regions."""
@@ -143,7 +143,13 @@ class MixHost(StageHost):
 
 
 def read_site(
-    host, row: int, hc: str, inject: bool = True, tag: int = None, dies: int = 1
+    host,
+    row: int,
+    hc: str,
+    inject: bool = True,
+    tag: int = None,
+    dies: int = 1,
+    codes: bool = False,
 ) -> dict:
     """The mailbox outputs of mixer site ``hc`` of pointer-table row ``row`` after a
     launch of ``host`` (a ``StageHost``; every tag checked against ``tag``, default
@@ -151,7 +157,8 @@ def read_site(
     side sums them, ``mix_geom.SUMS`` of the ``S / dies`` rows a die takes: branches
     0..2, and tt [S, 320] bf16), rstd [S, 4],
     x [S, 2560] bf16 and, with a combine, the inject partials of branches 0..2
-    [3, S, 4] and the gate [S, 4]."""
+    [3, S, 4] and the gate [S, 4]. ``codes``: x is the code words int32 [S, 640]
+    (``layout.mixx_codes``), and there are x_scale [S] and x_amax [S, 40]."""
     S = host.S
     tag = host.tag() if tag is None else tag
 
@@ -182,7 +189,14 @@ def read_site(
     reg = reg.view(S, R.LOWRANK, 2)[:, R.LOWRANK // 2 : R.LOWRANK // 2 + 4]
     assert bool((reg[..., 1] == tag).all()), "rstd pairs not written"
     out["rstd"] = reg[..., 0].contiguous().view(torch.float32).view(S, 4)
-    out["x"] = read("mixx").view(S, R.HIDDEN)
+    if codes:
+        words = lambda n, at: read("mixx", n, at).view(torch.int32)  # noqa: E731
+        out["x"] = words(S * LY.MIXX_CODES, 0).view(S, LY.MIXX_CODES)
+        out["x_scale"] = words(S, LY.mixx_scale(S, 0)).view(torch.float32)
+        amax = words(S * LY.MIX_UPS, LY.mixx_amax(S, 0, 0)).view(torch.float32)
+        out["x_amax"] = amax.view(S, LY.MIX_UPS)
+    else:
+        out["x"] = read("mixx").view(S, R.HIDDEN)
     if inject:
         out["inj_part"] = read("injp", (KS - 1) * S * 4).view(KS - 1, S, 4)
         out["gate"] = read("injp", S * 4, GATE_SLOT * S * 4).view(S, 4)

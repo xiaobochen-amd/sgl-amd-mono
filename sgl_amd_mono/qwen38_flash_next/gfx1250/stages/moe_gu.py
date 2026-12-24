@@ -278,13 +278,28 @@ def gu_finish(c, layer, accs, rks, blk, which, par):
             put(mid, rec + MID_CODE + blk, e8 << ((blk % 4) * 8), False)
 
 
-def gu_task(c, layer, e, blk, which, par):
+def gu_task(c, layer, e, blk, which, par, last_issued=None):
     """One wave's (expert ``e``, MX block ``blk``, super-row ``which`` of the block) from the weight loads to the
-    published ``mid`` pairs."""
+    published ``mid`` pairs. ``last_issued``: ``gu_chain``'s."""
     rw, rs = gu_rsrc(c, layer, e, 2 * blk + which)
     pend = [gu_issue(c, rw, rs, kc) for kc in range(GU_WINDOW)]
     rks = row_ranks(c, e)
-    gu_finish(c, layer, gu_chain(c, rw, rs, pend), rks, blk, which, par)
+    gu_finish(c, layer, gu_chain(c, rw, rs, pend, last_issued), rks, blk, which, par)
+
+
+# ---- the CTA's rank for the down tasks (``moe_down``, "Shares by rank"). Wave 15, of the first pair, has a task in
+# every round the CTA has any: it counts the CTA in behind the last loads of its last task, or at once if it has
+# none. Exactly one claim a CTA and layer.
+def count_in(c, layer, ntask, pos, r):
+    """In the live branch of round ``r`` (-1: in the branch of a wave without a task in round 0): claim, if wave
+    15 has no task in round ``r + 1``."""
+    go = ((r + 1) * PAIRS * POSITIONS + pos >= ntask) & (c.wave == WAVES - 1)
+    moe_state(c)[("claim", layer)] = go, moe_down.claim(c, layer, go)
+
+
+def keep_count(c, layer):
+    """In the same branch, where the wave waits for nothing else; the barrier behind the stage publishes the rank."""
+    moe_down.keep_claim(c, layer, *moe_state(c).pop(("claim", layer)))
 
 
 # ---------------------------------------------------------------- the CTA's progress, for its idle waves
@@ -352,10 +367,15 @@ def stage_gate_up(c, layer):
     all_rank_weights(c, keys)
     s4_stamp(c, 5)
     early = moe_down.whole_tiles(S)
+    ranked = LY.down_ranked(S)
+    if const_expr(ranked):
+        moe_state(c)[("claimed", layer)] = True
     ws, off = moe_down.no_weights(S), moe_down.lane_off(c)
     if live:
         rks = row_ranks(c, e)
         counted = (lambda: count_wave(c, last_issued_at(c))) if early else None
+        if const_expr(ranked):
+            counted = lambda: count_in(c, layer, ntask, pos, 0)  # noqa: E731
         accs = gu_chain(c, rw, rs, pend, counted)
         s4_stamp(c, 11, WAVES - 1)
         gu_finish(c, layer, accs, rks, blk, which, 0)
@@ -364,17 +384,27 @@ def stage_gate_up(c, layer):
             count_wave(c, mid_out_at(c))
             most = moe_down.tile_split(S)[2]
             ws = moe_down.rank_issue(c, layer, 0, most, ws, off)
+        if const_expr(ranked):
+            keep_count(c, layer)
     else:
         if const_expr(early):
             ws = down_early(c, layer, ntask, pos, ws, off)
         else:
+            if const_expr(ranked):
+                count_in(c, layer, ntask, pos, -1)
+                keep_count(c, layer)
             barrier()
     if const_expr(early):
         moe_state(c)[("down", layer)] = ws
     for r in range_constexpr(1, -(-max_slots(S) * GU_BLOCKS // (PAIRS * POSITIONS))):
         i = uniform((r * PAIRS + pair) * POSITIONS + pos)
         if i < ntask:
-            gu_task(c, layer, *task(i), which, r % 2)
+            if const_expr(ranked):
+                last = lambda: count_in(c, layer, ntask, pos, r)  # noqa: E731
+                gu_task(c, layer, *task(i), which, r % 2, last)
+                keep_count(c, layer)
+            else:
+                gu_task(c, layer, *task(i), which, r % 2)
         else:
             barrier()
     s4_stamp(c, 6)

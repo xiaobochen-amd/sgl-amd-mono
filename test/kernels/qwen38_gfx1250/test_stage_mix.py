@@ -248,6 +248,67 @@ def test_mix(S, kind, site):
 
 
 @needs_gpu
+@pytest.mark.parametrize("S", [8, 12, 16])
+@pytest.mark.parametrize("kind", ["mb", "global", "embed"])
+def test_mix_as_fp8_codes(S, kind):
+    """``layout.mixx_codes``: a layer's attention site hands over SGLang's quantization of the
+    x the bf16 build hands over, byte for byte, with everything else as in that build; eager
+    and in a graph on changing inputs. The other sites do not change."""
+    from qwen38_gfx1250.reference import fp8_codes_ref
+    from s1 import host as H
+    from s1 import kernels as K
+    from s1 import ref as R
+
+    from sgl_amd_mono.qwen38_flash_next.gfx1250 import layout as LY
+
+    host = H.MixHost(S, {"a": R.random_site(7)}, kind)
+    old, new = (K.build_mix(S, kind, "a", codes=c) for c in (False, True))
+    h_buf, _, tok_buf = host.streams(31)
+
+    def inputs(seed):
+        h, _, tok = host.streams(seed)
+        h_buf.copy_(h)
+        if tok_buf is not None:
+            tok_buf.copy_(tok)
+
+    def publish(tag=None):
+        host.publish_streams(h_buf, tok_buf, "a", tag=tag)
+
+    def check(got, want, what):
+        codes, scale = fp8_codes_ref(want["x"])
+        top = want["x"].float().abs().view(S, LY.MIX_UPS, -1).amax(-1)
+        want = {**want, "x": codes, "x_scale": scale, "x_amax": top}
+        assert got.keys() == want.keys()
+        for name in want:
+            assert torch.equal(got[name], want[name]), (what, name)
+
+    want, seeds = {}, (31, 32, 33)
+    for seed in seeds:
+        inputs(seed)
+        publish()
+        host.run(old)
+        want[seed] = {k: v.clone() for k, v in host.read_mix("a").items()}
+        host.next_step()
+        publish()
+        host.run(new)
+        assert host.error_words() == [0, 0, 0]
+        check(host.read_mix("a", codes=True), want[seed], f"eager {seed}")
+        host.next_step()
+    graph = host.capture(new, before=lambda: publish(tag=host.tag_dev()))
+    host.back = 1  # a replay ends with the step moved on
+    for i in range(60):
+        seed = seeds[(i * 2 + i // 3) % 3]
+        inputs(seed)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert host.error_words() == [0, 0, 0]
+        check(host.read_mix("a", codes=True), want[seed], f"replay {i}")
+    if kind == "mb":
+        for site in ("m", "final"):
+            _run_mix(S, "mb", site, seeds=(34,), graph=False, codes=True)
+
+
+@needs_gpu
 @pytest.mark.parametrize("S", WIDTHS)
 @pytest.mark.parametrize("base", [4, 130, 200])
 def test_mix_placement(S, base):

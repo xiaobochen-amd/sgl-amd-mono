@@ -64,9 +64,44 @@ QP_BYTES = LY.QP_RG * 16 * HIDDEN
 OP_BYTES = LY.OUT_RG * 16 * P.GDN_VAL_DIM
 
 
-def _key(S, kind="gdn", L=4):
-    """A launch of ``S`` rows: S / L requests of L tokens (L = 1: an MTP draft decode)."""
-    return MonoBuild(plan=kind, nreq=S // L, ntok=L)
+def _key(S, kind="gdn", L=4, codes=True):
+    """A launch of ``S`` rows: S / L requests of L tokens (L = 1: an MTP draft decode).
+    ``codes``: the activation arrives as FP8 codes where the rows allow it (``LY.og_codes``,
+    ``LY.mixx_codes``), as the runner builds the launches."""
+    return MonoBuild(plan=kind, nreq=S // L, ntok=L, og_codes=codes, mixx_codes=codes)
+
+
+# (rows, the hand-off option): both formats where the option makes a difference
+WIDTH_CODES = [(S, c) for S in WIDTHS for c in (True, False) if c or 4 < S <= 16]
+WIDTH_IDS = [f"S{S}-{'codes' if c and S > 4 else 'bf16'}" for S, c in WIDTH_CODES]
+
+
+def _publish_codes(host, name, x, tag):
+    """The rows ``x`` as FP8 codes and, behind them, their scales -> region ``name``."""
+    from qwen38_gfx1250.reference import fp8_codes_ref
+
+    codes, scale = fp8_codes_ref(x)
+    words = torch.cat([codes.reshape(-1), scale.view(torch.int32)])
+    host.publish(0, name, words.view(torch.bfloat16), tag=tag)
+
+
+def _publish_x(host, x, tag=None):
+    """``a.mixx`` as the mixer leaves it for ``host``'s launch: bf16 pairs or FP8 codes."""
+    if LY.mixx_codes(host.key):
+        _publish_codes(host, "a.mixx", x, tag)
+    else:
+        host.publish(0, "a.mixx", x, tag=tag)
+
+
+def _publish_og(host, og, kind, tag=None):
+    """``og`` as its producers of ``kind`` leave it for ``host``'s launch: bf16 pairs and the
+    row maxima's partials, or the FP8 codes and scales (and then nothing in ``og_amax``:
+    out_proj must not wait for it)."""
+    if LY.og_codes(host.key):
+        _publish_codes(host, "og", og, tag)
+        return
+    host.publish(0, "og", og, tag=tag)
+    host.publish(0, "og_amax", R.og_amax_parts(og, kind), tag=tag)
 
 
 # ---------------------------------------------------------------- kernels under test
@@ -113,6 +148,7 @@ def build_in_proj(
     look=None,
     key=None,
     tag="",
+    codes=True,
 ):
     from sgl_amd_mono.qwen38_flash_next.gfx1250.harness import build_stage_kernel
 
@@ -120,7 +156,7 @@ def build_in_proj(
         ch if ch.isalnum() else "_" for ch in f"{place}_sk{sk}_r{int(relay)}_{late}"
     )
     return build_stage_kernel(
-        key or _key(S),
+        key or _key(S, codes=codes),
         _traced(
             lambda c: P.stage_in_proj(c, 0, place, sk, relay, late),
             detail or landed,
@@ -144,11 +180,12 @@ def build_qsa_proj(
     look=None,
     key=None,
     tag="",
+    codes=True,
 ):
     from sgl_amd_mono.qwen38_flash_next.gfx1250.harness import build_stage_kernel
 
     return build_stage_kernel(
-        key or _key(S, "qsa", L),
+        key or _key(S, "qsa", L, codes),
         _traced(
             lambda c: P.stage_qsa_proj(c, 0, index, sk=sk), detail, False, gate, look
         ),
@@ -175,6 +212,7 @@ def build_out_proj(
     key=None,
     tag="",
     s1=False,
+    codes=True,
 ):
     """``stage_out_proj`` of layer 0; the residual source ``src`` is the global
     ``h_in``, "mb": the mailbox ``L1.h2``, or a mailbox of layer 0 by name
@@ -229,7 +267,7 @@ def build_out_proj(
                 )
 
     return build_stage_kernel(
-        key or _key(S, kind, L),
+        key or _key(S, kind, L, codes),
         _traced(body, detail, False, gate, look),
         name=f"out_proj_{kind}_{src}_d{int(dump)}_{mode}{base}_k{ks}_sk{sk}_r{int(relay)}_d{int(detail)}{_sw(gate, look)}{tag}_c{int(s1)}",
         stamps=stamps,
@@ -240,14 +278,16 @@ TL_PUB = 13  # timeline mark: a late-input test's publisher has issued its puts
 
 
 @flyc.jit
-def _late_publish(c, npub, base, mode, delay_ticks, what, busy=None):
+def _late_publish(c, npub, base, mode, delay_ticks, what, busy=None, scales=None):
     """Emulate the stage before: ``npub`` CTAs (placed ``mode`` at ``base``) publish
     the stage's inputs ``delay_ticks`` after CTA 0 entered the launch, then go on to
     the stage like every other CTA (they are the late ones). ``what``: [(mailbox,
     global slot of the int32 pair words [S][row_pairs], row_pairs, pairs a row and
     publisher)]: publisher k owns pairs ``k * per ..`` of every row. ``busy`` =
     (first placed index, CTAs, lead ticks): CTAs that go on to the stage only
-    ``lead`` ticks before the publish (their weights are not in flight before)."""
+    ``lead`` ticks before the publish (their weights are not in flight before).
+    ``scales`` = (mailbox, first pair, global slot of S words): publisher 0 puts them too
+    (the rows' scales behind FP8 codes)."""
     sync = c.mb(0, "part")
     if (c.bid == 0) & (c.tid == 0):
         c.put(sync, 0, fx.Int32(clock()), split=False)
@@ -265,6 +305,11 @@ def _late_publish(c, npub, base, mode, delay_ticks, what, busy=None):
             i = fx.min(c.tid // per, c.S - 1) * row_pairs + k * per + c.tid % per
             w = bo.buffer_load(rsrc(c.gptr(slot)), i, vec_width=1, dtype=T.i32)
             words.append((mbx, i, fx.Int32(w), c.tid < per * c.S))
+        if const_expr(scales is not None):
+            mbx, pair0, slot = scales
+            i = fx.min(c.tid, c.S - 1)
+            w = bo.buffer_load(rsrc(c.gptr(slot)), i, vec_width=1, dtype=T.i32)
+            words.append((mbx, pair0 + i, fx.Int32(w), (c.tid < c.S) & (k == 0)))
         t0 = uniform(c.poll([(sync, 0, 1)])[0][0])
         while (fx.Int32(clock()) - t0) < delay_ticks:
             rocdl.s_sleep(1)
@@ -302,9 +347,32 @@ def build_late(stage, S, delay_ticks, **kw):
 
         combine = combine_rows
 
+    codes = LY.og_codes(_key(S, kind))  # (and ``LY.mixx_codes``)
+
     @flyc.jit
     def body(c):
-        if const_expr(stage == "out_proj"):
+        if const_expr(stage == "out_proj" and codes):
+            _late_publish(
+                c,
+                48 * R_ if R_ != 3 else 128,  # (1536 pairs a row: a divisor of them)
+                0,
+                "spread",
+                delay_ticks,
+                [(c.mb(0, "og"), LY.G_TEST1, LY.OG_CODES, LY.OG_CODES // (48 * R_ if R_ != 3 else 128))],
+                scales=(c.mb(0, "og"), LY.og_scale(S, 0), LY.G_TEST2),
+            )  # fmt: skip
+        elif const_expr(codes):
+            _late_publish(
+                c,
+                MIX_UP_CTAS,
+                SITE_DOWN if site else MIX_UP_SLOT0,
+                "die",
+                delay_ticks,
+                [(c.mb(0, "a.mixx"), LY.G_TEST1, LY.MIXX_CODES, LY.MIXX_CODES // MIX_UP_CTAS)],
+                (0, SITE_DOWN, SITE_LEAD) if site else None,
+                scales=(c.mb(0, "a.mixx"), LY.mixx_scale(S, 0), LY.G_TEST2),
+            )  # fmt: skip
+        elif const_expr(stage == "out_proj"):
             _late_publish(
                 c,
                 48 * R_,
@@ -363,11 +431,11 @@ def build_late(stage, S, delay_ticks, **kw):
     )
 
 
-def _host(S, kind="gdn", stamps=False, L=4):
+def _host(S, kind="gdn", stamps=False, L=4, codes=True):
     from sgl_amd_mono.qwen38_flash_next.gfx1250.harness import StageHost
 
     return StageHost(
-        _key(S, kind, L),
+        _key(S, kind, L, codes),
         deadline_s=float(os.environ.get("S2_DEADLINE_S", "20")),
         stamps=stamps,
     )
@@ -518,7 +586,7 @@ def _replays(host, launch, publish, check, n=2):
 
 
 @needs_gpu
-@pytest.mark.parametrize("S", WIDTHS)
+@pytest.mark.parametrize("S,codes", WIDTH_CODES, ids=WIDTH_IDS)
 @pytest.mark.parametrize(
     "place,spread,late",
     [
@@ -528,23 +596,23 @@ def _replays(host, launch, publish, check, n=2):
         ("hv", False, IP_SITE),  # the mixer's site on die 0: 436 / 594 tiles a die
     ],
 )
-def test_in_proj_is_bit_identical_to_sglang(place, spread, late, S):
+def test_in_proj_is_bit_identical_to_sglang(place, spread, late, S, codes):
     weight, scale = R.packed_in_proj(seed=11, spread=spread)
-    host = _host(S)
+    host = _host(S, codes=codes)
     host.set_ptr(0, LY.P_IP, weight)
     host.set_ptr(0, LY.P_IP_S, scale)
-    launch = build_in_proj(S, place, late=late)
+    launch = build_in_proj(S, place, late=late, codes=codes)
     x = R.acts(S, HIDDEN, seed=S)
 
     def publish(tag, seed):
         if seed is not None:
             x.copy_(R.acts(S, HIDDEN, seed=seed + S))
         if tag is not None or seed is None:
-            host.publish(0, "a.mixx", x, tag=tag)
+            _publish_x(host, x, tag)
 
     def check(step):
         y = R.fp8_linear(x, weight, scale)[0][:, : LY.IP_ROWS].contiguous()
-        _check_rows(host, "ip", y, step, f"in_proj {place} S={S}")
+        _check_rows(host, "ip", y, step, f"in_proj {place} S={S} codes={codes}")
 
     publish(None, None)
     host.run(launch)
@@ -555,31 +623,37 @@ def test_in_proj_is_bit_identical_to_sglang(place, spread, late, S):
 
 # ---------------------------------------------------------------- qsa_proj
 @needs_gpu
-@pytest.mark.parametrize("S", WIDTHS)
+@pytest.mark.parametrize("S,codes", WIDTH_CODES, ids=WIDTH_IDS)
 @pytest.mark.parametrize("index", [True, False])
-def test_qsa_proj_is_bit_identical_to_sglang(index, S):
+def test_qsa_proj_is_bit_identical_to_sglang(index, S, codes):
     wq, sq = R.linear_param(R.QKV_ROWS, HIDDEN, seed=21, spread=index)
     wi, si = R.linear_param(R.IDX_ROWS, HIDDEN, seed=22)
-    host = _host(S, "qsa")
+    host = _host(S, "qsa", codes=codes)
     host.set_ptr(0, LY.P_IP, wq)
     host.set_ptr(0, LY.P_IP_S, sq)
     host.set_ptr(0, LY.P_IP2, wi)
     host.set_ptr(0, LY.P_IP2_S, si)
-    launch = build_qsa_proj(S, index)
+    launch = build_qsa_proj(S, index, codes=codes)
     x = R.acts(S, HIDDEN, seed=S + 40)
 
     def publish(tag, seed):
         if seed is not None:
             x.copy_(R.acts(S, HIDDEN, seed=seed + S))
         if tag is not None or seed is None:
-            host.publish(0, "a.mixx", x, tag=tag)
+            _publish_x(host, x, tag)
 
     def check(step):
         # two GEMMs, each with its own quantization of x, as SGLang runs them
         y = R.fp8_linear(x, wq, sq)[0]
         if index:
             y = torch.cat([y, R.fp8_linear(x, wi, si)[0]], 1)
-        _check_rows(host, "qp", y.contiguous(), step, f"qsa_proj index={index} S={S}")
+        _check_rows(
+            host,
+            "qp",
+            y.contiguous(),
+            step,
+            f"qsa_proj index={index} S={S} codes={codes}",
+        )
 
     publish(None, None)
     host.run(launch)
@@ -608,18 +682,18 @@ OP_CASES = [
 
 
 @needs_gpu
-@pytest.mark.parametrize("S", WIDTHS)
+@pytest.mark.parametrize("S,codes", WIDTH_CODES, ids=WIDTH_IDS)
 @pytest.mark.parametrize("kind,src,ks", OP_CASES)
-def test_out_proj_and_combine(kind, src, ks, S):
+def test_out_proj_and_combine(kind, src, ks, S, codes):
     weight, scale = R.linear_param(HIDDEN, R.VAL_DIM, seed=31, spread=(src == "mb"))
-    host = _host(S, kind)
+    host = _host(S, kind, codes=codes)
     host.set_ptr(0, LY.P_OUT, weight)
     host.set_ptr(0, LY.P_OUT_S, scale)
     y_out = torch.zeros(S, HIDDEN, device="cuda")
     host.set_ptr(host.n_layers, LY.G_TEST0, y_out)
     s1 = ks == "s1"
     ks = None if s1 else ks
-    launch = build_out_proj(S, kind, src, ks=ks, s1=s1)
+    launch = build_out_proj(S, kind, src, ks=ks, s1=s1, codes=codes)
     og = R.acts(S, R.VAL_DIM, seed=S + 50, scale=0.3)
     h = R.acts(S, HC_DIM, seed=S + 51, scale=0.5)
     injp = R.injp_parts(S, seed=S + 52)
@@ -632,8 +706,7 @@ def test_out_proj_and_combine(kind, src, ks, S):
             if src == "global":
                 host.h_in.copy_(h)
         if tag is not None or seed is None:
-            host.publish(0, "og", og, tag=tag)
-            host.publish(0, "og_amax", R.og_amax_parts(og, kind), tag=tag)
+            _publish_og(host, og, kind, tag)
             host.publish(0, "a.injp", injp, tag=tag)
             if src == "mb":
                 host.publish(1, "h2", h, tag=tag)
@@ -641,7 +714,7 @@ def test_out_proj_and_combine(kind, src, ks, S):
                 host.h_in.copy_(h)
 
     def check(step):
-        what = f"out_proj {kind} {src} ks={ks} s1={s1} S={S}"
+        what = f"out_proj {kind} {src} ks={ks} s1={s1} S={S} codes={codes}"
         y, _, xs = R.fp8_linear(og, weight, scale)
         assert torch.allclose(
             xs, og.float().abs().amax(-1).clamp_min(1e-10) / 448.0, rtol=1e-6
@@ -692,7 +765,7 @@ def test_draft_decode_rows(R_):
     host.set_ptr(0, LY.P_IP, wq)
     host.set_ptr(0, LY.P_IP_S, sq)
     x = R.acts(S, HIDDEN, seed=S + 70)
-    host.publish(0, "a.mixx", x)
+    _publish_x(host, x)
     host.run(build_qsa_proj(S, False, L=1))
     assert host.error_words() == [0, 0, 0]
     _check_rows(
@@ -709,8 +782,7 @@ def test_draft_decode_rows(R_):
     h = R.acts(S, HC_DIM, seed=S + 72, scale=0.5)
     injp = R.injp_parts(S, seed=S + 73)
     host.h_in.copy_(h)
-    host.publish(0, "og", og)
-    host.publish(0, "og_amax", R.og_amax_parts(og, "qsa"))
+    _publish_og(host, og, "qsa")
     host.publish(0, "a.injp", injp)
     host.run(build_out_proj(S, "qsa", "global", L=1))
     assert host.error_words() == [0, 0, 0]
@@ -804,11 +876,13 @@ class _OracleStage:
 
     def publish(self, tag=None):
         b = self.bench
-        b.publish(*self.inputs, tag=tag)
+        own = ("a.mixx", "og")  # bf16 or FP8 codes
+        b.publish(*(n for n in self.inputs if n not in own), tag=tag)
+        if "a.mixx" in self.inputs:
+            _publish_x(b.host, b.regions["a.mixx"].value.reshape(self.S, -1), tag)
         if self.stage == "out_proj":
-            # the producers' partials: with many rows the scales come from them
             og = b.regions["og"].value.reshape(self.S, -1)
-            b.host.publish(0, "og_amax", R.og_amax_parts(og, b.kind), tag=tag)
+            _publish_og(b.host, og, b.kind, tag)
             b.host.publish(
                 0, "a.injp", self.gate, 0, P.COMBINE_GATE_SLOT * self.S * R.HC, tag
             )
@@ -890,7 +964,7 @@ def test_oracle(step_kind, layer, fixture):
     from qwen38_gfx1250.mailbox_host import StageBench
 
     steps = load_fixture(fixture).steps(step_kind)
-    bench = StageBench(steps[0], layer)
+    bench = StageBench(steps[0], layer, og_codes=True, mixx_codes=True)
     stages = [_OracleStage(bench, stage, kw) for stage, kw in ORACLE[step_kind, layer]]
     for st in stages:
         st.publish()
@@ -977,17 +1051,17 @@ def _report(name, S, res, nbytes, budget):
         )
 
 
-def _in_proj_host(S, stamps=False):
+def _in_proj_host(S, stamps=False, codes=True):
     weight, scale = R.packed_in_proj(seed=11)
-    host = _host(S, stamps=stamps)
+    host = _host(S, stamps=stamps, codes=codes)
     host.set_ptr(0, LY.P_IP, weight)
     host.set_ptr(0, LY.P_IP_S, scale)
     return host, weight, scale
 
 
-def _out_proj_host(S, kind, stamps=False):
+def _out_proj_host(S, kind, stamps=False, codes=True):
     weight, scale = R.linear_param(HIDDEN, R.VAL_DIM, seed=31)
-    host = _host(S, kind, stamps=stamps)
+    host = _host(S, kind, stamps=stamps, codes=codes)
     host.set_ptr(0, LY.P_OUT, weight)
     host.set_ptr(0, LY.P_OUT_S, scale)
     og = R.acts(S, R.VAL_DIM, seed=S + 50, scale=0.3)
@@ -995,8 +1069,7 @@ def _out_proj_host(S, kind, stamps=False):
     injp = R.injp_parts(S, seed=S + 52)
 
     def publish(tag=None):
-        host.publish(0, "og", og, tag=tag)
-        host.publish(0, "og_amax", R.og_amax_parts(og, kind), tag=tag)
+        _publish_og(host, og, kind, tag)
         host.publish(0, "a.injp", injp, tag=tag)
 
     return host, weight, scale, og, publish
@@ -1023,21 +1096,19 @@ OP_TIMED = [
 
 
 @needs_gpu
-@pytest.mark.parametrize("S", WIDTHS)
+@pytest.mark.parametrize("S,codes", WIDTH_CODES, ids=WIDTH_IDS)
 @pytest.mark.parametrize("place,sk,relay", IP_TIMED)
-def test_time_in_proj(place, sk, relay, S):
-    host, _, _ = _in_proj_host(S, stamps=True)
-    launch = build_in_proj(S, place, stamps=True, sk=sk, relay=relay)
+def test_time_in_proj(place, sk, relay, S, codes):
+    host, _, _ = _in_proj_host(S, stamps=True, codes=codes)
+    launch = build_in_proj(S, place, stamps=True, sk=sk, relay=relay, codes=codes)
     x = R.acts(S, HIDDEN, seed=S)
-    host.publish(0, "a.mixx", x)
+    _publish_x(host, x)
     host.run(launch)
     assert host.error_words() == [0, 0, 0]
     host.next_step()
-    graph = host.capture(
-        launch, before=lambda: host.publish(0, "a.mixx", x, tag=host.tag_dev())
-    )
+    graph = host.capture(launch, before=lambda: _publish_x(host, x, host.tag_dev()))
     _report(
-        f"in_proj[{place}, sk={sk}, relay={relay}]",
+        f"in_proj[{place}, sk={sk}, relay={relay}, codes={codes}]",
         S,
         _stage_times(host, graph),
         IP_BYTES,
@@ -1054,13 +1125,11 @@ def test_time_in_proj_weights_landed():
     host, _, _ = _in_proj_host(S, stamps=True)
     launch = build_in_proj(S, "hv", stamps=True, landed=True)
     x = R.acts(S, HIDDEN, seed=S)
-    host.publish(0, "a.mixx", x)
+    _publish_x(host, x)
     host.run(launch)
     assert host.error_words() == [0, 0, 0]
     host.next_step()
-    graph = host.capture(
-        launch, before=lambda: host.publish(0, "a.mixx", x, tag=host.tag_dev())
-    )
+    graph = host.capture(launch, before=lambda: _publish_x(host, x, host.tag_dev()))
     last, own = [], []
     for _ in range(40):
         graph.replay()
@@ -1110,7 +1179,7 @@ def test_time_breakdown(stage, S):
         x = R.acts(S, HIDDEN, seed=S)
 
         def publish(tag=None):
-            host.publish(0, "a.mixx", x, tag=tag)
+            _publish_x(host, x, tag)
 
     publish()
     host.run(launch)
@@ -1122,41 +1191,39 @@ def test_time_breakdown(stage, S):
 
 
 @needs_gpu
-@pytest.mark.parametrize("S", WIDTHS)
-def test_time_qsa_proj(S):
+@pytest.mark.parametrize("S,codes", WIDTH_CODES, ids=WIDTH_IDS)
+def test_time_qsa_proj(S, codes):
     wq, sq = R.linear_param(R.QKV_ROWS, HIDDEN, seed=21)
     wi, si = R.linear_param(R.IDX_ROWS, HIDDEN, seed=22)
-    host = _host(S, "qsa", stamps=True)
+    host = _host(S, "qsa", stamps=True, codes=codes)
     for slot, t in ((LY.P_IP, wq), (LY.P_IP_S, sq), (LY.P_IP2, wi), (LY.P_IP2_S, si)):
         host.set_ptr(0, slot, t)
-    launch = build_qsa_proj(S, True, stamps=True)
+    launch = build_qsa_proj(S, True, stamps=True, codes=codes)
     x = R.acts(S, HIDDEN, seed=S)
-    host.publish(0, "a.mixx", x)
+    _publish_x(host, x)
     host.run(launch)
     assert host.error_words() == [0, 0, 0]
     host.next_step()
-    graph = host.capture(
-        launch, before=lambda: host.publish(0, "a.mixx", x, tag=host.tag_dev())
-    )
-    _report("qsa_proj", S, _stage_times(host, graph), QP_BYTES, 4)
+    graph = host.capture(launch, before=lambda: _publish_x(host, x, host.tag_dev()))
+    _report(f"qsa_proj[codes={codes}]", S, _stage_times(host, graph), QP_BYTES, 4)
     assert host.error_words() == [0, 0, 0]
 
 
 @needs_gpu
-@pytest.mark.parametrize("S", WIDTHS)
+@pytest.mark.parametrize("S,codes", WIDTH_CODES, ids=WIDTH_IDS)
 @pytest.mark.parametrize("kind,ks,sk,relay", OP_TIMED)
-def test_time_out_proj(kind, ks, sk, relay, S):
-    host, _, _, _, publish = _out_proj_host(S, kind, stamps=True)
+def test_time_out_proj(kind, ks, sk, relay, S, codes):
+    host, _, _, _, publish = _out_proj_host(S, kind, stamps=True, codes=codes)
     launch = build_out_proj(
-        S, kind, "global", dump=False, stamps=True, ks=ks, sk=sk, relay=relay
-    )
+        S, kind, "global", dump=False, stamps=True, ks=ks, sk=sk, relay=relay, codes=codes
+    )  # fmt: skip
     publish()
     host.run(launch)
     assert host.error_words() == [0, 0, 0]
     host.next_step()
     graph = host.capture(launch, before=lambda: publish(host.tag_dev()))
     _report(
-        f"out_proj[{kind}, ks={ks}, sk={sk}, relay={relay}]",
+        f"out_proj[{kind}, ks={ks}, sk={sk}, relay={relay}, codes={codes}]",
         S,
         _stage_times(host, graph),
         OP_BYTES,
@@ -1199,10 +1266,9 @@ def test_other_split_k_associations_differ_from_aiter(stage, ks, sk, relay, S):
     for rep in range(3):
         x = R.acts(S, n_in, seed=200 + rep + S, scale=0.3)
         if stage == "in_proj":
-            host.publish(0, "a.mixx", x)
+            _publish_x(host, x)
         else:
-            host.publish(0, "og", x)
-            host.publish(0, "og_amax", R.og_amax_parts(x, "gdn"))
+            _publish_og(host, x, "gdn")
             host.publish(0, "a.injp", R.injp_parts(S, seed=rep))
         host.run(launch)
         assert host.error_words() == [0, 0, 0]
@@ -1323,6 +1389,11 @@ def test_latency_behind_a_late_input(stage, kw, S):
         host.set_ptr(host.n_layers, LY.G_TEST2, amax)
         host.h_in.copy_(R.acts(S, HC_DIM, seed=S + 51, scale=0.5))
         injp = R.injp_parts(S, seed=S + 52)
+    if LY.og_codes(host.key):
+        from qwen38_gfx1250.reference import fp8_codes_ref
+
+        x, scales = fp8_codes_ref(x)
+        host.set_ptr(host.n_layers, LY.G_TEST2, scales)
     host.set_ptr(host.n_layers, LY.G_TEST1, x)
     launch = build_late(stage, S, LATE_TICKS, **kw)
 

@@ -180,9 +180,22 @@ def fp8_quant_rows(x: torch.Tensor):
     """SGLang's per-token dynamic FP8 quantization of a bf16 activation [n, K]:
     ``scale = max(amax_K |x|, 1e-10) / 448``, codes ``RNE(clamp(x / scale))`` ->
     (float8_e4m3fn [n, K], float32 [n, 1])."""
-    from sglang.srt.layers.quantization.fp8_kernel import per_token_group_quant_fp8
+    from sglang.srt.layers.quantization.fp8_utils import per_token_group_quant_fp8
 
     return per_token_group_quant_fp8(x, x.shape[-1])
+
+
+def fp8_codes_ref(x: torch.Tensor):
+    """``fp8_quant_rows`` in torch, in the layout of the launches' code hand-offs
+    (``layout.og_codes``): bf16 [S, K] -> (int32 [S, K / 4]: four E4M3 codes a word, the
+    first in the low byte; the rows' fp32 scales [S])."""
+    v = x.float()
+    amax = v.abs().amax(-1).clamp_min(1e-10)
+    # by a tensor: torch on a GPU multiplies by the reciprocal of a Python scalar, which is
+    # one ulp off for some rows; SGLang and the launches divide
+    scale = amax / torch.full_like(amax, 448.0)
+    codes = (v * (1.0 / scale)[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return codes.contiguous().view(torch.int32), scale
 
 
 def fp8_gemm(xq, x_scale, wq_t: torch.Tensor, w_scale: torch.Tensor) -> torch.Tensor:
